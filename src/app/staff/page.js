@@ -1229,7 +1229,17 @@ export default function StaffPage() {
     if (o.customer) {
       const c = typeof o.customer === 'string' ? JSON.parse(o.customer) : o.customer
       if ((c.name || '').toLowerCase().replace(/\s+/g, ' ').includes(q)) return true
-      if ((!isNumeric || qDigits.length >= 5) && (c.phone || '').replace(/\s+/g, '').includes(qDigits)) return true
+      // The preorder form saves phones as "20xxxxxxxx", but staff type them
+      // the way they are said aloud: "020 …", "+856 20 …", with dashes. A raw
+      // substring test missed every one of those, so the order looked lost.
+      // Compare digits only, with the country code and trunk 0 dropped.
+      const phoneDigits = s => s.replace(/\D/g, '').replace(/^856/, '').replace(/^0+/, '')
+      const phone = phoneDigits(c.phone || '')
+      const qPhone = phoneDigits(q)
+      if (phone && qPhone.length >= 5 && phone.includes(qPhone)) return true
+      // The last four digits are what a customer reads out at the counter.
+      // Four digits can also be a queue number, which is matched above.
+      if (phone && isNumeric && !qPadded && qDigits.length === 4 && phone.endsWith(qDigits)) return true
     }
     return false
   })
