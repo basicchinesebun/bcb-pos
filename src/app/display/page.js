@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../../lib/supabase'
 import { laoQrImage } from '../../lib/laoQr'
 
@@ -103,7 +103,36 @@ export default function DisplayPage() {
     }
   }, [])
 
-  const hasOrder = order.items && order.items.length > 0
+  // Whatever a till forgets to take down, this screen goes back to the menu by
+  // itself. Counted from when it was first seen here, so clocks need not agree.
+  const [staleAt, setStaleAt] = useState(null)
+  useEffect(() => {
+    if (!order.qrOnly && !order.items?.length) return
+    const t = setTimeout(() => setStaleAt(order.updatedAt || 0), order.qrOnly ? 3 * 60000 : 10 * 60000)
+    return () => clearTimeout(t)
+  }, [order.updatedAt])
+  const live = staleAt === null || staleAt !== (order.updatedAt || 0)
+  const qrOnly = live && order.qrOnly
+  const hasOrder = live && order.items && order.items.length > 0
+  // Nobody refreshes this screen, so it picks up a new version itself, but
+  // only while the menu is showing.
+  const idleRef = useRef(true)
+  useEffect(() => { idleRef.current = !qrOnly && !hasOrder })
+  useEffect(() => {
+    let first = null
+    const check = async () => {
+      try {
+        const r = await fetch('/display', { method: 'HEAD', cache: 'no-store' })
+        const tag = r.ok && r.headers.get('etag')
+        if (!tag) return
+        if (first === null) first = tag
+        else if (tag !== first && idleRef.current) window.location.reload()
+      } catch (_) {}
+    }
+    check()
+    const t = setInterval(check, 10 * 60000)
+    return () => clearInterval(t)
+  }, [])
   const total = hasOrder ? order.total || 0 : 0
   useEffect(() => {
     if (!(total > 0)) return
@@ -136,7 +165,7 @@ export default function DisplayPage() {
         {shopInfo.name}
       </div>
 
-      {order.qrOnly && qrImage ? (
+      {qrOnly && qrImage ? (
         /* QR-only mode: staff put the payment code up on its own, with no
            order attached, so someone can scan and pay without anything being
            rung up first. Fills the screen — it is meant to be scanned from

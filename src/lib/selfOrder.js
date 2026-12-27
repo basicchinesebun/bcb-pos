@@ -4,8 +4,8 @@
 // Until then qnum holds a random negative number: the column cannot be empty,
 // and it lets the phone find its own bill again after a dropped connection.
 //
-// Their price is always at least 10 kip under the menu price. Counter sales
-// end in 000, so money for a counter sale can never be taken for one of these.
+// They pay the menu price. Only when another bill nearby has the same total
+// does the later one go down 1 kip at a time (21,999, 21,998), to tell them apart.
 export const SELF_MARK = 'ສັ່ງເອງ'
 export const PAY_WINDOW = 30 * 60 * 1000 // how long after ordering money is still matched
 export const KEEP_APART = 45 * 60 * 1000 // no two bills this close share an amount

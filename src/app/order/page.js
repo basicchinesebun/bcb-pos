@@ -19,9 +19,9 @@ const store = (key, v) => {
 const load = key => { try { return JSON.parse(localStorage.getItem(key) || 'null') } catch (_) { return null } }
 
 // The bank alert only says how much came in, so each bill needs an amount of
-// its own: 10 kip less at a time until nobody else has it. Paid bills count
-// too, or a late second alert could pay the next customer's bill. Never a round
-// thousand, because that is what counter sales look like. Run after the bill is
+// its own: full price, or 1 kip less at a time while another bill has it. Paid
+// self-orders count too, or a late second alert could pay the next customer's
+// bill. Run after the bill is
 // written: phones that send in the same moment only see each other then, and
 // the earliest bill keeps its price.
 async function settleAmount(bill) {
@@ -30,15 +30,17 @@ async function settleAmount(bill) {
     for (let clean = 0, n = 0; clean < 2 && n < 8; n++) {
       if (n) await pause(350)
       const since = new Date(Date.now() - KEEP_APART).toISOString()
-      const { data, error } = await supabase.from('orders').select('id,total')
+      const { data: near, error } = await supabase.from('orders').select('id,total,paid,discount_reason')
         .eq('type', 'walkin').eq('cancelled', false).lt('id', bill.id).gte('created_at', since)
       if (error) break
+      // Finished counter sales are left out: their money is already in.
+      const data = near.filter(o => !o.paid || o.discount_reason === SELF_MARK)
       const used = new Set(data.map(o => o.total))
-      if (!used.has(total) && total % 1000) { clean++; continue }
+      if (!used.has(total)) { clean++; continue }
       clean = 0
       // Phones sending together each skip one place per bill ahead of them.
-      let off = Math.max(1, data.filter(o => o.total === total).length) * 10
-      while (used.has(total - off) || (total - off) % 1000 === 0) off += 10
+      let off = Math.max(1, data.filter(o => o.total === total).length)
+      while (used.has(total - off)) off++
       if (total - off < 1000) break
       const { data: ok } = await supabase.from('orders')
         .update({ total: total - off, discount: discount + off, discount_reason: SELF_MARK })
@@ -325,7 +327,7 @@ export default function OrderPage() {
         key, at: Date.now(), deltas: all, packs: filled, bags: groups,
         row: {
           qnum: unpaidKey(), type: 'walkin', status: 'pending', items: JSON.stringify(items),
-          total: total - 10, discount: 10, discount_reason: SELF_MARK,
+          total, discount: 0, discount_reason: SELF_MARK,
           bag_type: null, bag_label: groups.join(' | '), done: false, cancelled: false,
         },
       }

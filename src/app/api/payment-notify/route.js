@@ -12,6 +12,21 @@ const hash = s => createHash('sha256').update(String(s)).digest()
 const log = (action, detail) => supabase.from('audit_log')
   .insert({ staff_name: 'OnePay Shop', action, detail }).then(() => {}, () => {})
 
+// A preorder or a counter sale of this amount just now, or one on the customer
+// screen this minute.
+async function rivals(total) {
+  const [near, screen] = await Promise.all([
+    supabase.from('orders').select('type,discount_reason,created_at').eq('total', total).eq('cancelled', false)
+      .gte('created_at', new Date(Date.now() - KEEP_APART).toISOString()),
+    supabase.from('shop_config').select('value').eq('key', 'display_order').maybeSingle(),
+  ])
+  if (near.error || screen.error) return true
+  let showing = 0
+  try { showing = JSON.parse(screen.data?.value || '{}').total || 0 } catch (_) {}
+  return showing === total || near.data.some(o => o.type === 'online' ||
+    (o.discount_reason !== SELF_MARK && Date.now() - new Date(o.created_at) < 10 * 60000))
+}
+
 export async function POST(req) {
   const secret = process.env.PAYMENT_NOTIFY_TOKEN
   if (!secret) return Response.json({ ok: false, why: 'off' }, { status: 503 })
@@ -40,6 +55,12 @@ export async function POST(req) {
     const open = data.filter(o => !o.paid && Date.now() - new Date(o.created_at) < PAY_WINDOW)
     if (open.length === 1) {
       const bill = open[0]
+      // A counter sale or a preorder can bring in the same round amount. If one
+      // is around, whose money this is stays for staff to say.
+      if (bill.total % 1000 === 0 && await rivals(bill.total)) {
+        await log('money_check', bill.total.toLocaleString('en-US'))
+        return Response.json({ ok: true, result: 'ask-staff' })
+      }
       const { row, changed } = await giveQueue(supabase, bill.id,
         { paid: true, payment_method: 'qr', paid_amount: bill.total, status: 'confirmed' }, { onlyUnpaid: true })
       if (!changed) return Response.json({ ok: true, result: row?.paid ? 'already' : 'cancelled' })
