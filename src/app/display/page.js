@@ -1,8 +1,7 @@
 'use client'
 
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import { supabase } from '../../lib/supabase'
-import { laoQrImage } from '../../lib/laoQr'
 
 export default function DisplayPage() {
   const [shopInfo, setShopInfo] = useState({ name: 'Basic Chinese Bun' })
@@ -12,7 +11,6 @@ export default function DisplayPage() {
   const [prices, setPrices] = useState([])
   const [images, setImages] = useState({})
   const [stock, setStock] = useState([])
-  const [payQr, setPayQr] = useState(null) // { total, src }: the shop's QR with this bill's amount locked in
 
   useEffect(() => {
     if (!supabase) return
@@ -103,51 +101,12 @@ export default function DisplayPage() {
     }
   }, [])
 
-  // Whatever a till forgets to take down, this screen goes back to the menu by
-  // itself. Counted from when it was first seen here, so clocks need not agree.
-  const [staleAt, setStaleAt] = useState(null)
-  useEffect(() => {
-    if (!order.qrOnly && !order.items?.length) return
-    const t = setTimeout(() => setStaleAt(order.updatedAt || 0), order.qrOnly ? 3 * 60000 : 10 * 60000)
-    return () => clearTimeout(t)
-  }, [order.updatedAt])
-  const live = staleAt === null || staleAt !== (order.updatedAt || 0)
-  const qrOnly = live && order.qrOnly
-  const hasOrder = live && order.items && order.items.length > 0
-  // Nobody refreshes this screen, so it picks up a new version itself, but
-  // only while the menu is showing.
-  const idleRef = useRef(true)
-  useEffect(() => { idleRef.current = !qrOnly && !hasOrder })
-  useEffect(() => {
-    let first = null
-    const check = async () => {
-      try {
-        const r = await fetch('/display', { method: 'HEAD', cache: 'no-store' })
-        const tag = r.ok && r.headers.get('etag')
-        if (!tag) return
-        if (first === null) first = tag
-        else if (tag !== first && idleRef.current) window.location.reload()
-      } catch (_) {}
-    }
-    check()
-    const t = setInterval(check, 10 * 60000)
-    return () => clearInterval(t)
-  }, [])
-  const total = hasOrder ? order.total || 0 : 0
-  useEffect(() => {
-    if (!(total > 0)) return
-    let on = true
-    laoQrImage(total).then(src => { if (on) setPayQr({ total, src }) }).catch(() => {})
-    return () => { on = false }
-  }, [total])
-  // Never leave the last bill's amount up under a new total. If the locked QR
-  // cannot be made, the shop's ordinary one is shown and the customer types.
-  const billQr = payQr?.total === total ? payQr.src : qrImage
+  const hasOrder = order.items && order.items.length > 0
   // QR goes up for every payment method. It was hidden on cash sales for a
   // while on the theory that it was clutter, but at the counter the customer
   // often switches to transferring once they see the total — and staff want
   // it there without having to re-ring the sale.
-  const showQr = !!billQr
+  const showQr = !!qrImage
 
   // The board fits exactly 8 cards (4 x 2) and stays on one page — no
   // rotation. Shops carry more items than that, so order them the same way
@@ -165,7 +124,7 @@ export default function DisplayPage() {
         {shopInfo.name}
       </div>
 
-      {qrOnly && qrImage ? (
+      {order.qrOnly && qrImage ? (
         /* QR-only mode: staff put the payment code up on its own, with no
            order attached, so someone can scan and pay without anything being
            rung up first. Fills the screen — it is meant to be scanned from
@@ -268,7 +227,7 @@ export default function DisplayPage() {
           {showQr && (
             <div className="flex flex-col items-center justify-center gap-3 rounded-3xl p-6" style={{ background: 'var(--warm-white)' }}>
               <div className="text-sm font-black tracking-widest uppercase" style={{ color: 'var(--gray3)' }}>ສະແກນຊຳລະ</div>
-              <img src={billQr} alt="QR" className="rounded-xl" style={{ width: '100%', maxWidth: 460 }} />
+              <img src={qrImage} alt="QR" className="rounded-xl" style={{ width: '100%', maxWidth: 460 }} />
             </div>
           )}
         </div>
