@@ -4,6 +4,94 @@ import { useState, useEffect, useCallback } from 'react'
 import { supabase } from '../../lib/supabase'
 import ContactSection from '../../components/ContactSection'
 import ClosedOverlay from '../../components/ClosedOverlay'
+import { laoQrImage } from '../../lib/laoQr'
+
+const TICKET_KEY = 'bcb-order-ticket'
+const TICKET_LIFE = 6 * 60 * 60 * 1000
+
+const ATTEMPT_KEY = 'bcb-order-attempt'
+const pause = ms => new Promise(r => setTimeout(r, ms))
+// The database client keeps retrying quietly for a long time without a
+// connection; a customer at the counter should hear about it in seconds.
+const within = (ms, job) => Promise.race([job, pause(ms).then(() => { throw new Error('network timeout') })])
+const store = (key, v) => {
+  try { v ? localStorage.setItem(key, JSON.stringify(v)) : localStorage.removeItem(key) } catch (_) {}
+}
+const load = key => { try { return JSON.parse(localStorage.getItem(key) || 'null') } catch (_) { return null } }
+
+// Two unpaid bills with the same total cannot be told apart when the money
+// arrives, so the later one is made a little cheaper, 10 kip at a time. Run
+// after the bill is written: phones that send in the same moment only see
+// each other then, and the lowest queue number keeps its price.
+async function settleAmount(bill) {
+  let { total, discount } = bill
+  try {
+    for (let clean = 0, n = 0; clean < 2 && n < 8; n++) {
+      if (n) await pause(350)
+      const since = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+      const { data, error } = await supabase.from('orders').select('qnum,total')
+        .eq('type', 'walkin').eq('paid', false).eq('cancelled', false).lt('qnum', bill.qnum).gte('created_at', since)
+      if (error) break
+      const used = data.map(o => o.total)
+      const same = used.filter(x => x === total).length
+      if (!same) { clean++; continue }
+      clean = 0
+      let off = same * 10
+      while (used.includes(total - off)) off += 10
+      if (total - off < 1000) break
+      const { data: ok } = await supabase.from('orders')
+        .update({ total: total - off, discount: discount + off, discount_reason: 'ຍອດບໍ່ໃຫ້ຊ້ຳກັນ' })
+        .eq('id', bill.id).eq('paid', false).select('id')
+      if (!ok?.length) break
+      total -= off; discount += off
+    }
+  } catch (_) {}
+  return { total, discount }
+}
+
+// The payment tablet is split into screens 1-4. Each unpaid bill holds one, so
+// the customer is told "screen 2" instead of hunting for a queue number. Kept
+// in bag_type, a column the shop never used. Lowest queue number wins a clash.
+const SCREENS = [1, 2, 3, 4]
+const SCREEN_LIFE = 10 * 60 * 1000
+async function takeScreen(bill, screen, fresh) {
+  try {
+    for (let n = 0; n < 6; n++) {
+      if (n) await pause(350)
+      const { data, error } = await supabase.from('orders').select('qnum,bag_type')
+        .eq('type', 'walkin').eq('paid', false).eq('cancelled', false).neq('id', bill.id)
+        .gte('created_at', new Date(Date.now() - SCREEN_LIFE).toISOString())
+      if (error) return screen
+      const lost = screen && data.some(o => o.bag_type === screen && o.qnum < bill.qnum)
+      if (screen && !lost) { if (n) return screen; if (!fresh) return screen; continue }
+      const free = SCREENS.filter(s => !data.some(o => o.bag_type === s))
+      // Phones sending in the same moment each skip one place per earlier bill.
+      const ahead = fresh ? data.filter(o => !o.bag_type && o.qnum < bill.qnum).length : 0
+      const next = free[ahead] || null
+      if (next === screen) return screen
+      const { error: failed } = await supabase.from('orders').update({ bag_type: next }).eq('id', bill.id)
+      if (failed) return screen
+      screen = next
+      if (!screen) return null
+    }
+  } catch (_) {}
+  return screen
+}
+
+// Was the bill of an earlier try written after all? A dropped connection can
+// lose the answer after the database has already saved the order.
+async function findBill(att) {
+  const { data, error } = await supabase.from('orders').select('id,qnum,total,discount')
+    .eq('type', 'walkin').eq('qnum', att.row.qnum).gte('created_at', new Date(att.at - 60000).toISOString()).limit(1)
+  if (error) throw error
+  return data[0] || null
+}
+
+const giveBack = async att => {
+  const back = {}
+  Object.entries(att.deltas).forEach(([i, q]) => { back[i] = -q })
+  await supabase.rpc('deduct_stock', { p_key: 'stock_shop', p_deltas: back })
+}
 
 // Allocated by the database, not here. Reading the counter, adding one and
 // writing it back hands two customers the same queue number whenever two
@@ -46,6 +134,52 @@ export default function OrderPage() {
   const [branches, setBranches] = useState([])
   const [loading, setLoading] = useState(true)
   const [bagMode, setBagMode] = useState('items')
+  const [ticket, setTicket] = useState(null) // the order just sent: id, amount, items, state
+  const [payQr, setPayQr] = useState(null)
+
+  // A refresh, or coming back from the bank app, must not lose the queue number.
+  useEffect(() => {
+    const t = load(TICKET_KEY)
+    if (t?.id && Date.now() - t.at < TICKET_LIFE) { setTicket(t); setQnum(t.qnum); setStep(4); return }
+    store(TICKET_KEY, null)
+    const att = load(ATTEMPT_KEY)
+    if (!att?.row || !supabase) return
+    // The page was closed in the middle of sending.
+    findBill(att).then(async bill => {
+      if (bill) return openTicket(att, bill)
+      store(ATTEMPT_KEY, null)
+      await giveBack(att)
+    }).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    if (!ticket) { setPayQr(null); return }
+    laoQrImage(ticket.total).then(setPayQr).catch(() => setPayQr(null))
+  }, [ticket?.id, ticket?.total])
+
+  // Follow this one order until it is handed over. One tiny row, only while
+  // the page is on screen, so it costs the database next to nothing.
+  useEffect(() => {
+    if (!ticket?.id || !supabase || ['done', 'cancelled'].includes(ticket.state)) return
+    let stop = false
+    const check = async () => {
+      if (document.hidden) return
+      const { data } = await supabase.from('orders').select('paid,status,done,cancelled,total').eq('id', ticket.id).maybeSingle()
+      if (stop || !data) return
+      const state = data.cancelled || data.status === 'rejected' ? 'cancelled' : data.done ? 'done' : data.paid ? 'paid' : 'wait'
+      let screen = ticket.screen || null
+      if (state === 'wait') screen = Date.now() - ticket.at < SCREEN_LIFE ? await takeScreen(ticket, screen, false) : null
+      if (stop || (state === ticket.state && data.total === ticket.total && screen === (ticket.screen || null))) return
+      if (state === 'done') navigator.vibrate?.([300, 150, 300])
+      const next = { ...ticket, state, screen, total: data.total }
+      setTicket(next)
+      store(TICKET_KEY, next)
+    }
+    check()
+    const timer = setInterval(check, 5000)
+    document.addEventListener('visibilitychange', check)
+    return () => { stop = true; clearInterval(timer); document.removeEventListener('visibilitychange', check) }
+  }, [ticket])
 
   // Load shop data
   useEffect(() => {
@@ -192,10 +326,50 @@ export default function OrderPage() {
     })
   }
 
+  // Writes the bill, or picks up the one an earlier try already wrote.
+  async function send(att, bill) {
+    if (!bill) {
+      const { data, error } = await within(12000, supabase.from('orders').insert(att.row).select('id,qnum,total,discount').single())
+        .catch(error => ({ data: null, error }))
+      bill = data
+      if (error?.code) {
+        // The database said no, so nothing was written: put the buns back.
+        store(ATTEMPT_KEY, null)
+        await giveBack(att)
+        throw error
+      }
+      // No answer at all: look for the bill before saying it failed.
+      for (let n = 0; error && !bill; n++) {
+        await pause(1200)
+        try { bill = await within(2500, findBill(att)); if (!bill) throw error } catch (e) { if (n >= 1) throw e }
+      }
+    }
+    await openTicket(att, bill)
+  }
+
+  async function openTicket(att, bill) {
+    const paid = await settleAmount(bill)
+    const screen = await takeScreen(bill, null, true)
+    const t = { id: bill.id, qnum: bill.qnum, total: paid.total, off: paid.discount, state: 'wait', screen, at: att.at, items: att.items, bags: att.bags }
+    store(TICKET_KEY, t)
+    store(ATTEMPT_KEY, null)
+    setTicket(t)
+    setQnum(t.qnum)
+    setStep(4)
+  }
+
   async function submitOrder() {
     if (bagPacks.every(b => !Object.keys(b).length)) return
     setSubmitting(true)
     try {
+      const key = JSON.stringify(bagPacks) + JSON.stringify(effectiveSelected)
+      const old = load(ATTEMPT_KEY)
+      if (old?.row) {
+        const bill = await within(8000, findBill(old))
+        if (bill || old.key === key) { await send(old, bill); return }
+        store(ATTEMPT_KEY, null)
+        await giveBack(old)
+      }
       const nextQ = await nextWalkinQnum()
 
       const items = Object.entries(effectiveSelected).map(([i, qty]) => ({
@@ -241,37 +415,37 @@ export default function OrderPage() {
       }
       if (Array.isArray(taken.stock)) setStock(taken.stock)
 
-      const { error } = await supabase.from('orders').insert({
-        qnum: nextQ,
-        type: 'walkin',
-        status: 'pending',
-        items: JSON.stringify(items),
-        total: totalPrice,
-        bag_type: null,
-        bag_label: packingLabel,
-        done: false,
-        cancelled: false,
-      })
-      // The buns are already off the shelf, so put them back rather than
-      // leaving stock short for an order that was never written.
-      if (error) {
-        const giveBack = {}
-        Object.entries(effectiveSelected).forEach(([i, q]) => { giveBack[i] = -q })
-        await supabase.rpc('deduct_stock', { p_key: 'stock_shop', p_deltas: giveBack })
-        throw error
+      const att = {
+        key, at: Date.now(), deltas: effectiveSelected, bags: groups.join(' / '),
+        items: items.map(({ name, qty }) => ({ name, qty })),
+        row: {
+          qnum: nextQ,
+          type: 'walkin',
+          status: 'pending',
+          items: JSON.stringify(items),
+          total: totalPrice,
+          bag_type: null,
+          bag_label: packingLabel,
+          done: false,
+          cancelled: false,
+        },
       }
-
-      setQnum(nextQ)
-      setStep(4)
+      store(ATTEMPT_KEY, att)
+      await send(att, null)
     } catch (e) {
       console.error('submitOrder error:', e)
-      alert('❌ ເກີດບັນຫາ: ' + (e.message || 'unknown'))
+      alert(/fetch|network|load failed/i.test(e.message || '')
+        ? 'ເນັດຂັດຂ້ອງ ຍັງບໍ່ຮູ້ວ່າສົ່ງໄດ້ບໍ\nກະລຸນາກົດສົ່ງອີກຄັ້ງ ລະບົບຈະບໍ່ສ້າງບິນຊ້ຳ'
+        : '❌ ເກີດບັນຫາ: ' + (e.message || 'unknown'))
     } finally {
       setSubmitting(false)
     }
   }
 
   function resetOrder() {
+    if (ticket?.state === 'wait' && !window.confirm(`ຄິວ ${String(ticket.qnum).padStart(4, '0')} ຍັງບໍ່ຈ່າຍ. ຈະສັ່ງໃໝ່ບໍ?`)) return
+    store(TICKET_KEY, null)
+    setTicket(null)
     setSelected({})
     setBagPacks([{}])
     setQnum(null)
@@ -317,7 +491,7 @@ export default function OrderPage() {
     sub: (prices[+i] || 0) * qty,
   }))
 
-  if (codeValid === false) return (
+  if (codeValid === false && step !== 4) return (
     <div className="min-h-dvh flex flex-col items-center justify-center px-6" style={{ background: '#3d1f0a' }}>
       <div className="text-center flex flex-col items-center gap-4">
         <div className="text-5xl">🔐</div>
@@ -368,7 +542,7 @@ export default function OrderPage() {
         </div>
       )}
       {/* Closed overlay — covers entire screen when walk-in is OFF */}
-      {!shopOpen && (
+      {!shopOpen && step !== 4 && (
         <ClosedOverlay
           shopInfo={shopInfo}
           branches={branches}
@@ -838,7 +1012,7 @@ export default function OrderPage() {
       )}
 
       {/* ─── STEP 4: Ticket ─── */}
-      {step === 4 && qnum && (
+      {step === 4 && qnum && ticket && (
         <>
           <div className="sticky top-0 z-10 text-center py-4" style={{ background: 'var(--brown)' }}>
             <div className="font-serif text-xl font-black" style={{ color: 'var(--cream)' }}>ບັດຄິວ · Queue Ticket</div>
@@ -856,25 +1030,19 @@ export default function OrderPage() {
                   {String(qnum).padStart(4, '0')}
                 </div>
                 <div className="rounded-xl p-3 text-sm font-bold text-left leading-loose" style={{ background: 'var(--cream2)', color: 'var(--brown2)' }}>
-                  {selectedItems.map((it, i) => (
+                  {ticket.items.map((it, i) => (
                     <div key={i}>{it.name} × {it.qty}</div>
                   ))}
-                  {bagLabel && <div className="text-xs mt-1" style={{ color: 'var(--gray3)' }}>{bagLabel}</div>}
+                  {ticket.bags && <div className="text-xs mt-1" style={{ color: 'var(--gray3)' }}>{ticket.bags}</div>}
                 </div>
                 <div className="flex justify-between text-xs font-bold mt-3 px-1" style={{ color: 'var(--gray3)' }}>
-                  <span>ລວມ: {totalPrice.toLocaleString()} ກີບ</span>
-                  <span>{new Date().toLocaleTimeString('lo-LA', { hour: '2-digit', minute: '2-digit', hour12: false })}</span>
+                  <span>ລວມ: {ticket.total.toLocaleString()} ກີບ</span>
+                  <span>{new Date(ticket.at).toLocaleTimeString('lo-LA', { hour: '2-digit', minute: '2-digit', hour12: false })}</span>
                 </div>
               </div>
-              <div className="text-center py-4 px-4" style={{ background: '#3d1f0a' }}>
-                <div className="font-black text-base leading-snug" style={{ color: 'var(--cream)' }}>
-                  💰 ກະລຸນາໄປຊຳລະເງິນທີ່ເຄົາເຕີ້<br/>ເພື່ອຮັບໃບບິນ
-                </div>
-                <div className="text-xs font-bold mt-1" style={{ color: 'rgba(253,246,238,0.55)' }}>
-                  ຫຼັງຈາກຊຳລະແລ້ວ ກະລຸນາລໍຖ້າການຮຽກຄິວ
-                </div>
-              </div>
+              <TicketState ticket={ticket} />
             </div>
+            {ticket.state === 'wait' && payQr && <PayBox ticket={ticket} qr={payQr} />}
             <ContactSection />
           </div>
 
@@ -886,7 +1054,7 @@ export default function OrderPage() {
                 // Draw ticket as PNG on canvas
                 const W = 600
                 const lineH = 38
-                const boxH = selectedItems.length * lineH + 56
+                const boxH = ticket.items.length * lineH + 56
                 const H = 120 + 180 + boxH + 70
                 const canvas = document.createElement('canvas')
                 canvas.width = W; canvas.height = H
@@ -919,9 +1087,9 @@ export default function OrderPage() {
                 ctx.fill()
                 ctx.fillStyle = '#6b4226'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'left'
                 let y = boxY + 38
-                selectedItems.forEach(it => { ctx.fillText(`${it.name}  ×${it.qty}`, 64, y); y += lineH })
+                ticket.items.forEach(it => { ctx.fillText(`${it.name}  ×${it.qty}`, 64, y); y += lineH })
                 ctx.fillStyle = '#999'; ctx.font = '15px sans-serif'
-                ctx.fillText(`ລວມ: ${totalPrice.toLocaleString()} ກີບ`, 64, boxY + boxH - 16)
+                ctx.fillText(`ລວມ: ${ticket.total.toLocaleString()} ກີບ`, 64, boxY + boxH - 16)
 
                 // Footer
                 ctx.fillStyle = '#f0e0cc'; ctx.fillRect(0, boxY + boxH + 14, W, H)
@@ -946,6 +1114,58 @@ export default function OrderPage() {
           </div>
         </>
       )}
+    </div>
+  )
+}
+
+const STATES = {
+  wait: ['#b45309', '💰 ຍັງບໍ່ໄດ້ຈ່າຍ', 'ຈ່າຍດ້ວຍ QR ຂ້າງລຸ່ມ ຫຼື ຈ່າຍຢູ່ເຄົາເຕີ'],
+  paid: ['#2d6a2d', '✓ ຈ່າຍແລ້ວ', 'ພວກເຮົາກຳລັງກຽມໃຫ້ ກະລຸນາລໍຖ້າເອີ້ນຄິວ'],
+  done: ['#2d6a2d', '🛍 ເຄື່ອງພ້ອມແລ້ວ', 'ມາຮັບຢູ່ໜ້າຮ້ານໄດ້ເລີຍ'],
+  cancelled: ['#b3261e', '✕ ອໍເດີນີ້ຖືກຍົກເລີກ', 'ກະລຸນາຖາມພະນັກງານ'],
+}
+
+function TicketState({ ticket }) {
+  const [color, title, text] = STATES[ticket.state] || STATES.wait
+  if (ticket.state === 'wait' && ticket.screen) return (
+    <div className="text-center py-4 px-4" role="status" style={{ background: color, color: '#fff' }}>
+      <div className="font-black text-lg leading-snug">ໄປທີ່ຈໍໜ້າຮ້ານ ແລ້ວສະແກນ</div>
+      <div className="flex items-center justify-center gap-4 my-3">
+        <span className="font-black text-3xl">QR ເບີ</span>
+        <span className="rounded-full flex items-center justify-center font-black leading-none"
+          style={{ width: 92, height: 92, fontSize: 60, background: '#3d1f0a', color: '#fdf6ee', border: '4px solid #fdf6ee' }}>{ticket.screen}</span>
+      </div>
+      <div className="text-base font-black">{ticket.total.toLocaleString()} ກີບ</div>
+    </div>
+  )
+  return (
+    <div className="text-center py-4 px-4" role="status" style={{ background: color, color: '#fff' }}>
+      <div className="font-black text-xl leading-snug">{title}</div>
+      <div className="text-sm font-bold mt-1">{text}</div>
+    </div>
+  )
+}
+
+function PayBox({ ticket, qr }) {
+  async function save() {
+    const name = `pay-${String(ticket.qnum).padStart(4, '0')}.png`
+    const blob = await (await fetch(qr)).blob()
+    const file = new File([blob], name, { type: 'image/png' })
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return } catch (e) { if (e.name === 'AbortError') return }
+    }
+    const a = document.createElement('a'); a.href = qr; a.download = name; a.click()
+  }
+  return (
+    <div className="w-full max-w-sm mx-auto mt-4 rounded-2xl p-4 text-center" style={{ background: '#fff', border: '2px solid #e8d5c0' }}>
+      <div className="text-sm font-bold" style={{ color: 'var(--gray3)' }}>ຍອດທີ່ຕ້ອງຈ່າຍ</div>
+      <div className="font-black leading-tight" style={{ fontSize: 34, color: 'var(--brown)' }}>{ticket.total.toLocaleString()} ກີບ</div>
+      {ticket.off > 0 && <div className="text-xs font-bold" style={{ color: 'var(--gray3)' }}>ຫຼຸດໃຫ້ {ticket.off} ກີບ</div>}
+      <img src={qr} alt="QR ຈ່າຍເງິນ" className="w-full max-w-[260px] mx-auto" />
+      <button onClick={save} className="w-full py-3 rounded-2xl font-black text-base" style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
+        ບັນທຶກ QR ໄປຈ່າຍໃນແອັບທະນາຄານ
+      </button>
+      <div className="text-xs font-bold mt-2" style={{ color: 'var(--gray3)' }}>ຈ່າຍເງິນສົດ ຈ່າຍຢູ່ເຄົາເຕີໄດ້ເລີຍ</div>
     </div>
   )
 }
