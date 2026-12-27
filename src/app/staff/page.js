@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { supabase } from '../../lib/supabase'
+import { isSelf, qLabel, giveQueue } from '../../lib/selfOrder'
 
 // Allocated by the database, not here. Reading the counter, adding one and
 // writing it back hands two customers the same queue number whenever two
@@ -193,6 +194,8 @@ export default function StaffPage() {
   // the cash drawer; 'tablet' is a second person taking orders on an iPad with
   // its own printer, and must not touch either.
   const [stationMode, setStationMode] = useState('main')
+  // Set on every device at once from here or from Staff v2.
+  const [v1Off, setV1Off] = useState(false)
   useEffect(() => {
     // ?tablet=1 wins over whatever is stored, so the iPad can be given a
     // bookmark that always lands in tablet mode — nobody has to remember to
@@ -677,10 +680,10 @@ export default function StaffPage() {
           ...o, items: JSON.stringify(newItems), total: newTotal, bag_label: newBagLabel,
           discount: newDiscount, discount_reason: newReason,
         } : o))
-      logActivity('edit_order', `#${String(editOrder.qnum).padStart(4, '0')} → ${newTotal.toLocaleString()}`
+      logActivity('edit_order', `#${qLabel(editOrder.qnum)} → ${newTotal.toLocaleString()}`
         + (newDiscount > 0 ? ` (ສ່ວນລົດ ${newDiscount.toLocaleString()} · ${newReason})` : ''))
       setEditOrder(null)
-      showToast(`✏️ #${String(editOrder.qnum).padStart(4, '0')} ແກ້ໄຂແລ້ວ`, 'green')
+      showToast(`✏️ #${qLabel(editOrder.qnum)} ແກ້ໄຂແລ້ວ`, 'green')
     } catch (e) { showToast('❌ ' + (e.message || 'error'), 'red') }
     finally { setEditSaving(false) }
   }
@@ -844,13 +847,24 @@ export default function StaffPage() {
   // forgotten, leaving paid orders sitting invisible to the kitchen.
   async function markPaid(o, method) {
     const patch = { paid: true, payment_method: method, paid_amount: o.total || 0, status: 'confirmed' }
-    setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, ...patch } : ord))
-    await supabase.from('orders').update(patch).eq('id', o.id)
     setPayingId(null)
-    showToast(`💰 #${String(o.qnum).padStart(4,'0')} ຮັບເງິນ + ສົ່ງຄົວແລ້ວ`, 'green')
-    logActivity('mark_paid', `#${String(o.qnum).padStart(4, '0')} · ${method}`)
+    let row = { ...o, ...patch }
+    if (isSelf(o)) {
+      // A self-order gets its queue number here, unless the bank alert was a
+      // moment faster and has already given it one.
+      try { row = (await giveQueue(supabase, o.id, patch, { onlyUnpaid: true })).row }
+      catch (e) { showToast('❌ ' + (e.message || 'error'), 'red'); return }
+      if (row.cancelled) { showToast('ບິນນີ້ຍົກເລີກແລ້ວ', 'orange'); loadOrders('recent'); return }
+      setOrders(prev => prev.map(ord => ord.id === o.id ? row : ord))
+    } else {
+      setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, ...patch } : ord))
+      await supabase.from('orders').update(patch).eq('id', o.id)
+    }
+    showToast(`💰 #${qLabel(row.qnum)} ຮັບເງິນ + ສົ່ງຄົວແລ້ວ`, 'green')
+    logActivity('mark_paid', `#${qLabel(row.qnum)} · ${method}`)
     if (method === 'cash' && settings.autoKickDrawer !== false) kickDrawer({ auto: true })
-    if (shouldAutoprint(o)) setTimeout(() => smartPrint({ ...o, ...patch }), 300)
+    // Self-orders are printed by the effect below, whoever took the payment.
+    if (!isSelf(o) && shouldAutoprint(o)) setTimeout(() => smartPrint(row), 300)
   }
 
   // After an edit changes the total, the money already in the drawer no
@@ -860,12 +874,13 @@ export default function StaffPage() {
     const patch = { paid_amount: o.total || 0 }
     setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, ...patch } : ord))
     await supabase.from('orders').update(patch).eq('id', o.id)
-    logActivity('settle_balance', `#${String(o.qnum).padStart(4, '0')} → ${(o.total || 0).toLocaleString()}`)
-    showToast(`💰 #${String(o.qnum).padStart(4,'0')} ເຄລຍຍອດແລ້ວ`, 'green')
+    logActivity('settle_balance', `#${qLabel(o.qnum)} → ${(o.total || 0).toLocaleString()}`)
+    showToast(`💰 #${qLabel(o.qnum)} ເຄລຍຍອດແລ້ວ`, 'green')
     kickDrawer()
   }
 
   function announce(qnum) {
+    if (!(qnum > 0)) return
     saveConfig('current_queue', String(qnum))
     if (!settings.soundOn) return
     window.speechSynthesis.cancel()
@@ -1130,6 +1145,7 @@ export default function StaffPage() {
     if (cfg.profit_pin) setProfitPin(cfg.profit_pin)
     if (cfg.staff_roster) try { setStaffRoster(JSON.parse(cfg.staff_roster)) } catch (_) {}
     if (cfg.walkin_code) setWalkinCode(cfg.walkin_code)
+    setV1Off(cfg.staff_v1_off === '1')
     if (cfg.blocked_ips) try { setBlockedIps(JSON.parse(cfg.blocked_ips)) } catch (_) {}
     if (cfg.blocked_fp) try { setBlockedFp(JSON.parse(cfg.blocked_fp)) } catch (_) {}
 
@@ -1154,6 +1170,16 @@ export default function StaffPage() {
       { key, value: typeof value === 'string' ? value : JSON.stringify(value) },
       { onConflict: 'key' }
     )
+  }
+
+  async function restV1(off) {
+    if (off && !window.confirm('ພັກໜ້ານີ້ທຸກເຄື່ອງ ແລ້ວໄປໃຊ້ Staff v2 ບໍ?\nເປີດກັບມາໄດ້ທຸກເວລາ')) return
+    const { error } = await supabase.from('shop_config')
+      .upsert({ key: 'staff_v1_off', value: off ? '1' : '0' }, { onConflict: 'key' })
+    if (error) { showToast('❌ ' + (error.message || 'error'), 'red'); return }
+    setV1Off(off)
+    logActivity('toggle_setting', off ? 'ພັກໜ້າ Staff ເກົ່າ' : 'ເປີດໜ້າ Staff ເກົ່າ')
+    if (off) window.location.href = '/staff-v2'
   }
 
   // ─── Quick Order computed ───
@@ -1279,6 +1305,7 @@ export default function StaffPage() {
     .filter(m => (m.shop > 0 && m.shop <= LOW_STOCK) || (m.online > 0 && m.online <= LOW_STOCK))
 
   async function doneOrder(o) {
+    if (!(o.qnum > 0)) { showToast('ບິນນີ້ຍັງບໍ່ຈ່າຍ ກົດຮັບເງິນກ່ອນ', 'orange'); return }
     const doneAt = new Date().toISOString()
     // Optimistic update — moves card to archive immediately without waiting for realtime
     setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, done: true, done_at: doneAt } : ord))
@@ -1287,8 +1314,8 @@ export default function StaffPage() {
     // otherwise a finished order's total sits there until someone notices.
     if (displayOrderId === o.id) { clearDisplay(); setDisplayOrderId(null) }
     announce(o.qnum)
-    showToast(`✅ ຄິວ ${String(o.qnum).padStart(4,'0')} Done`, 'green')
-    logActivity('done_order', `#${String(o.qnum).padStart(4, '0')}`)
+    showToast(`✅ ຄິວ ${qLabel(o.qnum)} Done`, 'green')
+    logActivity('done_order', `#${qLabel(o.qnum)}`)
     // No printing here. The receipt already came out when the order was paid
     // for (markPaid / submitQuickOrder) or confirmed (confirmOrder), so
     // printing again on Done handed the customer a second copy — and since
@@ -1306,8 +1333,8 @@ export default function StaffPage() {
     // ready, exactly like every other order type already works.
     setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, status: 'confirmed' } : ord))
     await supabase.from('orders').update({ status: 'confirmed' }).eq('id', o.id)
-    showToast(`🍳 ສົ່ງຄົວ #${String(o.qnum).padStart(4,'0')}`, 'green')
-    logActivity('confirm_order', `#${String(o.qnum).padStart(4, '0')}`)
+    showToast(`🍳 ສົ່ງຄົວ #${qLabel(o.qnum)}`, 'green')
+    logActivity('confirm_order', `#${qLabel(o.qnum)}`)
     if (shouldAutoprint(o)) setTimeout(() => smartPrint(o), 300)
   }
 
@@ -1344,7 +1371,7 @@ export default function StaffPage() {
   }
 
   async function doneBatch() {
-    const list = orders.filter(o => doneBatchSelected.has(o.id))
+    const list = orders.filter(o => doneBatchSelected.has(o.id) && o.qnum > 0)
     if (!list.length) { showToast('ກະລຸນາເລືອກລາຍການ', 'orange'); return }
     const doneAt = new Date().toISOString()
     const ids = list.map(o => o.id)
@@ -1365,10 +1392,17 @@ export default function StaffPage() {
   }
 
   async function confirmWalkin(o) {
-    setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, status: 'confirmed' } : ord))
-    await supabase.from('orders').update({ status: 'confirmed' }).eq('id', o.id)
-    showToast(`🍳 ສົ່ງຄົວ #${String(o.qnum).padStart(4,'0')}`, 'green')
-    if (shouldAutoprint(o)) setTimeout(() => smartPrint(o), 300)
+    let row = { ...o, status: 'confirmed' }
+    if (!(o.qnum > 0)) {
+      try { row = (await giveQueue(supabase, o.id, { status: 'confirmed' })).row }
+      catch (e) { showToast('❌ ' + (e.message || 'error'), 'red'); return }
+      setOrders(prev => prev.map(ord => ord.id === o.id ? row : ord))
+    } else {
+      setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, status: 'confirmed' } : ord))
+      await supabase.from('orders').update({ status: 'confirmed' }).eq('id', o.id)
+    }
+    showToast(`🍳 ສົ່ງຄົວ #${qLabel(row.qnum)}`, 'green')
+    if (!isSelf(o) && shouldAutoprint(o)) setTimeout(() => smartPrint(row), 300)
   }
 
   // Pushes an order that already exists (e.g. self-ordered via /order while
@@ -1385,7 +1419,7 @@ export default function StaffPage() {
     const items = typeof o.items === 'string' ? JSON.parse(o.items) : o.items || []
     writeDisplay({ items, total: o.total || 0, method: 'qr' })
     setDisplayOrderId(o.id)
-    showToast(`📺 ສົ່ງຄິວ #${String(o.qnum).padStart(4, '0')} ຂຶ້ນຈໍລູກຄ້າ`, 'green')
+    showToast(`📺 ສົ່ງຄິວ #${qLabel(o.qnum)} ຂຶ້ນຈໍລູກຄ້າ`, 'green')
   }
 
   // Put an order's items back on the shelf it came off. Cancelling and
@@ -1425,7 +1459,7 @@ export default function StaffPage() {
       // shelf, so rejecting a walk-in credited stock the shop did not have.
       await returnStockFor(o)
       await supabase.from('orders').update({ status: 'rejected' }).eq('id', o.id)
-      logActivity('reject_order', `#${String(o.qnum).padStart(4, '0')}`)
+      logActivity('reject_order', `#${qLabel(o.qnum)}`)
       showToast('✕ ປະຕິເສດ', 'orange')
     })
   }
@@ -1445,7 +1479,7 @@ export default function StaffPage() {
       : ord))
     await returnStockFor(o)
     await supabase.from('orders').update({ cancelled: true, cancel_reason: reason }).eq('id', o.id)
-    logActivity('cancel_order', `#${String(o.qnum).padStart(4, '0')} — ${reason || 'ບໍ່ໄດ້ໃສ່ເຫດຜົນ'}`)
+    logActivity('cancel_order', `#${qLabel(o.qnum)} — ${reason || 'ບໍ່ໄດ້ໃສ່ເຫດຜົນ'}`)
     showToast('ຍົກເລີກ', 'orange')
   }
 
@@ -2394,7 +2428,7 @@ setStockShop(newSS); setStockOnline(newSO)
     if (shopInfo.phone) write('Tel: ' + shopInfo.phone, { align: 1 })
     line('=')
     write('QUEUE', { align: 1 })
-    write(String(o.qnum).padStart(4, '0'), { align: 1, big: true, bold: true })
+    write(o.qnum > 0 ? qLabel(o.qnum) : '----', { align: 1, big: true, bold: true })
     const escDate = new Date(o.created_at)
     write((isNaN(escDate.getTime()) ? new Date() : escDate).toLocaleString('lo-LA'), { align: 1 })
     line()
@@ -2472,6 +2506,45 @@ setStockShop(newSS); setStockOnline(newSO)
   function shouldAutoprint(o) {
     return settings.autoprintOn && o?.type !== 'online'
   }
+
+  // Receipts of self-orders come out by themselves once paid, whether the bank
+  // alert or a staff member marked them. Several tills watch the same orders,
+  // so each one signs receipt_log first and only the earliest signature prints.
+  // Only a till with a real printer takes part: the browser's own print window
+  // would just block the screen. A till that was closed catches up on opening.
+  const selfPrintRef = useRef(new Set())
+  useEffect(() => {
+    if (!supabase || !settings.autoprintOn || v1Off) return
+    if (!usbDeviceRef.current && !btCharRef.current && !serialPortRef.current) return
+    const since = Date.now() - 45 * 60 * 1000
+    const due = orders.filter(o => isSelf(o) && o.paid && o.qnum > 0 && !o.done && !o.cancelled
+      && new Date(o.created_at).getTime() > since && !selfPrintRef.current.has(o.id))
+      .sort((a, b) => a.qnum - b.qnum)
+    if (!due.length) return
+    due.forEach(o => selfPrintRef.current.add(o.id))
+    ;(async () => {
+      for (const o of due) {
+        try {
+          const method = usbDeviceRef.current ? 'usb' : btCharRef.current ? 'bluetooth' : 'serial'
+          const { data: seen, error } = await supabase.from('receipt_log').select('id').eq('order_id', o.id).limit(1)
+          if (error) throw error
+          if (seen.length) continue
+          const { data: mine, error: e2 } = await supabase.from('receipt_log')
+            .insert({ order_id: o.id, qnum: o.qnum, printed_by: 'ອັດຕະໂນມັດ', method }).select('id').single()
+          if (e2) throw e2
+          const { data: first, error: e3 } = await supabase.from('receipt_log').select('id')
+            .eq('order_id', o.id).order('id', { ascending: true }).limit(1)
+          if (e3) throw e3
+          if (first[0]?.id !== mine.id) continue
+          lastPrintRef.current.set(o.id, Date.now())
+          showToast(`💰 #${qLabel(o.qnum)} ຈ່າຍແລ້ວ ກຳລັງພິມ`, 'green')
+          if (usbDeviceRef.current) await usbPrint(o)
+          else if (btCharRef.current) await btPrint(o)
+          else if (serialPortRef.current) await serialPrint(o)
+        } catch (_) { selfPrintRef.current.delete(o.id) } // the next refresh tries again
+      }
+    })()
+  }, [orders, settings.autoprintOn, usbConnected, serialConnected, v1Off])
 
   function smartPrint(o, { force = false } = {}) {
     const key = o.id || `q${o.qnum}`
@@ -2771,7 +2844,7 @@ setStockShop(newSS); setStockOnline(newSO)
     push(() => {
       ctx.font = `900 ${Math.round(88 * s)}px Arial, Helvetica, 'DejaVu Sans', sans-serif`
       ctx.textAlign = 'center'
-      ctx.fillText(String(o.qnum ?? '').padStart(4, '0'), W/2, y += Math.round(96 * s))
+      ctx.fillText(o.qnum > 0 ? qLabel(o.qnum) : '----', W/2, y += Math.round(96 * s))
     })
     push(() => { ctx.font = f(18); ctx.textAlign = 'center'; ctx.fillStyle = '#000'; ctx.fillText(dateStr, W/2, y += Math.round(24 * s)) })
     push(() => { y += Math.round(8 * s); dash() })
@@ -3070,7 +3143,7 @@ setStockShop(newSS); setStockOnline(newSO)
   // way to tell a quiet day from a day spent selling damaged stock cheap.
   // The list price of everything sold is salesTotal + salesDiscount.
   const salesDiscount = salesOrders.reduce((s, o) => s + (o.discount || 0), 0)
-  const salesDiscountOrders = salesOrders.filter(o => (o.discount || 0) > 0).length
+  const salesDiscountOrders = salesOrders.filter(o => (o.discount || 0) > 0 && !(isSelf(o) && o.discount < 1000)).length
   const walkinTotal = salesOrders.filter(o => o.type === 'walkin').reduce((s, o) => s + (o.total || 0), 0)
   const onlineTotal = salesOrders.filter(o => o.type === 'online').reduce((s, o) => s + (o.total || 0), 0)
   const menuCount = {}
@@ -3138,7 +3211,7 @@ setStockShop(newSS); setStockOnline(newSO)
       const items = typeof o.items === 'string' ? JSON.parse(o.items) : o.items || []
       const dt = new Date(o.done_at || o.created_at)
       rows.push([
-        String(o.qnum).padStart(4, '0'),
+        qLabel(o.qnum),
         localDayStr(dt),
         dt.toLocaleTimeString('lo-LA', { hour: '2-digit', minute: '2-digit', hour12: false }),
         o.type === 'online' ? 'Online' : 'Walk-in',
@@ -3250,6 +3323,15 @@ setStockShop(newSS); setStockOnline(newSO)
     </div>
   )
 
+  if (v1Off) return (
+    <div className="min-h-screen flex flex-col items-center justify-center gap-4 px-6 text-center" style={{ background: 'var(--cream)', color: 'var(--brown)' }}>
+      <div className="text-2xl font-black">ໜ້າ Staff ເກົ່າ ພັກຢູ່</div>
+      <div className="text-sm font-bold">ຂໍ້ມູນທັງໝົດຢູ່ໃນ Staff v2 ແລ້ວ</div>
+      <a href="/staff-v2" className="btn-primary px-8 py-4 rounded-2xl text-lg font-black">ໄປ Staff v2</a>
+      <button onClick={() => restV1(false)} className="px-6 py-3 rounded-xl text-sm font-black border" style={{ borderColor: 'var(--brown)' }}>ເປີດໜ້ານີ້ກັບມາໃຊ້</button>
+    </div>
+  )
+
   return (
     <div className="h-dvh flex flex-col overflow-hidden" style={{ background: 'var(--cream)' }}>
       {/* Toast */}
@@ -3325,6 +3407,8 @@ setStockShop(newSS); setStockOnline(newSO)
                 className={`text-xs font-black px-3 py-2 rounded-lg border ${isTablet ? 'border-amber-400 text-amber-300' : 'border-[rgba(253,246,238,0.35)] text-[#fdf6ee]'}`}>
                 {isTablet ? '📱 Tablet' : '🖥 ຫຼັກ'}
               </button>
+              <button onClick={() => restV1(true)} title="ພັກໜ້ານີ້ ແລ້ວໄປ Staff v2"
+                className="text-xs font-black px-3 py-2 rounded-lg border border-[rgba(253,246,238,0.35)] text-[#fdf6ee]">ໄປ v2</button>
               {/* Only offer the connections this browser can actually make.
                   On an iPad neither exists — Safari has no WebUSB or Web
                   Bluetooth, and every browser there is Safari underneath — so
@@ -3717,7 +3801,7 @@ setStockShop(newSS); setStockOnline(newSO)
                     return (
                       <div key={p.id} className="flex items-center justify-between py-2 border-b border-[#f5ebe0] text-xs">
                         <div>
-                          <div className="font-black" style={{ color: 'var(--brown)' }}>#{String(p.qnum).padStart(4, '0')} · {p.method}</div>
+                          <div className="font-black" style={{ color: 'var(--brown)' }}>#{qLabel(p.qnum)} · {p.method}</div>
                           <div style={{ color: 'var(--gray3)' }}>{p.printed_by || 'ບໍ່ລະບຸ'} · {new Date(p.created_at).toLocaleString('lo-LA')}</div>
                         </div>
                         {ord && (
@@ -4295,7 +4379,7 @@ setStockShop(newSS); setStockOnline(newSO)
                         <div className="flex justify-between items-start mb-2">
                           <div className="flex items-center gap-2">
                             <div className="font-serif text-2xl font-black" style={{ color: 'var(--brown)' }}>
-                              #{String(o.qnum).padStart(4,'0')}
+                              {o.qnum > 0 ? `#${qLabel(o.qnum)}` : o.bag_type > 0 ? `QR ເບີ ${o.bag_type}` : 'ລໍຈ່າຍ'}
                             </div>
                             {!o.done && !o.cancelled && o.status !== 'rejected' && (
                               <button onClick={() => openEditOrder(o)} className="py-1 px-2 rounded-lg text-xs font-black" style={{ background: '#eff6ff', color: '#1d4ed8' }}>✏️ ແກ້</button>
@@ -4547,7 +4631,7 @@ setStockShop(newSS); setStockOnline(newSO)
                                 return n
                               })}
                             >
-                              <span className="font-black text-sm w-10 flex-shrink-0" style={{ color: 'var(--brown)' }}>#{String(o.qnum).padStart(4,'0')}</span>
+                              <span className="font-black text-sm w-10 flex-shrink-0" style={{ color: 'var(--brown)' }}>#{qLabel(o.qnum)}</span>
                               <span className="text-xs flex-shrink-0" style={{ color: 'var(--gray3)' }}>{time}</span>
                               <span className={`tag text-xs flex-shrink-0 ${o.type === 'online' ? 'bg-orange-50 text-orange-700' : 'bg-blue-50 text-blue-700'}`}>{o.type === 'online' ? '🌐' : '🏪'}</span>
                               {o.done && <span className="tag bg-green-50 text-green-700 text-xs flex-shrink-0">✓ Done</span>}
@@ -5394,7 +5478,7 @@ setStockShop(newSS); setStockOnline(newSO)
                       {sel ? '✓' : ''}
                     </div>
                     <div className="font-serif font-black text-xl flex-shrink-0" style={{ color: 'var(--brown)' }}>
-                      #{String(o.qnum).padStart(4, '0')}
+                      #{qLabel(o.qnum)}
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="text-xs font-bold truncate" style={{ color: 'var(--gray3)' }}>
@@ -5481,7 +5565,7 @@ setStockShop(newSS); setStockOnline(newSO)
                     </div>
                     {/* Queue number */}
                     <div className="w-14 flex-shrink-0 font-black text-lg text-center" style={{ color: 'var(--brown)', fontVariantNumeric: 'tabular-nums' }}>
-                      {String(o.qnum).padStart(4, '0')}
+                      {qLabel(o.qnum)}
                     </div>
                     {/* Customer info */}
                     <div className="flex-1 min-w-0">
@@ -5533,7 +5617,7 @@ setStockShop(newSS); setStockOnline(newSO)
           <div className="flex items-center gap-3 px-4 py-3 flex-shrink-0" style={{ background: 'var(--brown)' }}>
             <button onClick={() => setEditOrder(null)} className="text-xl font-black w-8" style={{ color: 'var(--cream)' }}>✕</button>
             <div className="flex-1 font-serif font-black text-lg" style={{ color: 'var(--cream)' }}>
-              ✏️ ແກ້ໄຂ #{String(editOrder.qnum).padStart(4, '0')}
+              ✏️ ແກ້ໄຂ #{qLabel(editOrder.qnum)}
             </div>
           </div>
           <div className="flex-1 overflow-y-auto p-4">
@@ -6169,7 +6253,7 @@ setStockShop(newSS); setStockOnline(newSO)
           >
             <div className="px-6 py-5 text-center" style={{ background: 'var(--brown)' }}>
               <div className="font-serif text-xl font-black" style={{ color: 'var(--cream)' }}>
-                ຍົກເລີກອໍເດີ #{String(cancelModal.qnum).padStart(4, '0')}
+                ຍົກເລີກອໍເດີ #{qLabel(cancelModal.qnum)}
               </div>
             </div>
             <div className="px-6 py-5 flex flex-col gap-3">

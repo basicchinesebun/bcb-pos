@@ -1,10 +1,9 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../../lib/supabase'
-import ContactSection from '../../components/ContactSection'
 import ClosedOverlay from '../../components/ClosedOverlay'
-import { laoQrImage } from '../../lib/laoQr'
+import { SELF_MARK, KEEP_APART, unpaidKey } from '../../lib/selfOrder'
 
 const TICKET_KEY = 'bcb-order-ticket'
 const TICKET_LIFE = 6 * 60 * 60 * 1000
@@ -19,28 +18,30 @@ const store = (key, v) => {
 }
 const load = key => { try { return JSON.parse(localStorage.getItem(key) || 'null') } catch (_) { return null } }
 
-// Two unpaid bills with the same total cannot be told apart when the money
-// arrives, so the later one is made a little cheaper, 10 kip at a time. Run
-// after the bill is written: phones that send in the same moment only see
-// each other then, and the lowest queue number keeps its price.
+// The bank alert only says how much came in, so each bill needs an amount of
+// its own: 10 kip less at a time until nobody else has it. Paid bills count
+// too, or a late second alert could pay the next customer's bill. Never a round
+// thousand, because that is what counter sales look like. Run after the bill is
+// written: phones that send in the same moment only see each other then, and
+// the earliest bill keeps its price.
 async function settleAmount(bill) {
   let { total, discount } = bill
   try {
     for (let clean = 0, n = 0; clean < 2 && n < 8; n++) {
       if (n) await pause(350)
-      const since = new Date(Date.now() - 10 * 60 * 1000).toISOString()
-      const { data, error } = await supabase.from('orders').select('qnum,total')
-        .eq('type', 'walkin').eq('paid', false).eq('cancelled', false).lt('qnum', bill.qnum).gte('created_at', since)
+      const since = new Date(Date.now() - KEEP_APART).toISOString()
+      const { data, error } = await supabase.from('orders').select('id,total')
+        .eq('type', 'walkin').eq('cancelled', false).lt('id', bill.id).gte('created_at', since)
       if (error) break
-      const used = data.map(o => o.total)
-      const same = used.filter(x => x === total).length
-      if (!same) { clean++; continue }
+      const used = new Set(data.map(o => o.total))
+      if (!used.has(total) && total % 1000) { clean++; continue }
       clean = 0
-      let off = same * 10
-      while (used.includes(total - off)) off += 10
+      // Phones sending together each skip one place per bill ahead of them.
+      let off = Math.max(1, data.filter(o => o.total === total).length) * 10
+      while (used.has(total - off) || (total - off) % 1000 === 0) off += 10
       if (total - off < 1000) break
       const { data: ok } = await supabase.from('orders')
-        .update({ total: total - off, discount: discount + off, discount_reason: 'ຍອດບໍ່ໃຫ້ຊ້ຳກັນ' })
+        .update({ total: total - off, discount: discount + off, discount_reason: SELF_MARK })
         .eq('id', bill.id).eq('paid', false).select('id')
       if (!ok?.length) break
       total -= off; discount += off
@@ -50,23 +51,23 @@ async function settleAmount(bill) {
 }
 
 // The payment tablet is split into screens 1-4. Each unpaid bill holds one, so
-// the customer is told "screen 2" instead of hunting for a queue number. Kept
-// in bag_type, a column the shop never used. Lowest queue number wins a clash.
+// the customer is told "screen 2". Kept in bag_type, a column the shop never
+// used. The earliest bill wins a clash.
 const SCREENS = [1, 2, 3, 4]
 const SCREEN_LIFE = 10 * 60 * 1000
 async function takeScreen(bill, screen, fresh) {
   try {
     for (let n = 0; n < 6; n++) {
       if (n) await pause(350)
-      const { data, error } = await supabase.from('orders').select('qnum,bag_type')
+      const { data, error } = await supabase.from('orders').select('id,bag_type')
         .eq('type', 'walkin').eq('paid', false).eq('cancelled', false).neq('id', bill.id)
         .gte('created_at', new Date(Date.now() - SCREEN_LIFE).toISOString())
       if (error) return screen
-      const lost = screen && data.some(o => o.bag_type === screen && o.qnum < bill.qnum)
+      const lost = screen && data.some(o => o.bag_type === screen && o.id < bill.id)
       if (screen && !lost) { if (n) return screen; if (!fresh) return screen; continue }
       const free = SCREENS.filter(s => !data.some(o => o.bag_type === s))
       // Phones sending in the same moment each skip one place per earlier bill.
-      const ahead = fresh ? data.filter(o => !o.bag_type && o.qnum < bill.qnum).length : 0
+      const ahead = fresh ? data.filter(o => !o.bag_type && o.id < bill.id).length : 0
       const next = free[ahead] || null
       if (next === screen) return screen
       const { error: failed } = await supabase.from('orders').update({ bag_type: next }).eq('id', bill.id)
@@ -93,54 +94,64 @@ const giveBack = async att => {
   await supabase.rpc('deduct_stock', { p_key: 'stock_shop', p_deltas: back })
 }
 
-// Allocated by the database, not here. Reading the counter, adding one and
-// writing it back hands two customers the same queue number whenever two
-// orders are taken at the same moment — a second till, or the /order kiosk
-// and the counter together. next_qnum does the increment under a row lock.
-async function nextWalkinQnum() {
-  const { data, error } = await supabase.rpc('next_qnum', { p_key: 'next_queue_walkin' })
-  if (error || data == null) throw new Error('ອອກເລກຄິວບໍ່ໄດ້: ' + (error?.message || 'no value'))
-  return data
+// Put an unpaid bill's buns back and close it, so the customer can change the
+// order. Does nothing if the money has already arrived.
+async function dropBill(t) {
+  const { data, error } = await supabase.from('orders').update({ cancelled: true, cancel_reason: 'ລູກຄ້າແກ້ເອງ' })
+    .eq('id', t.id).eq('paid', false).eq('status', 'pending').eq('cancelled', false).select('id')
+  if (error) throw error
+  if (data.length && t.deltas) await giveBack(t)
+  return data.length > 0
 }
 
-const EMOJIS = ['🥟','🍫','🍵','🧁','🍞','🥐','🍮']
-
-const QUICK_BAGS = [
-  { id: 'single',  icon: '🛍',     label: 'ຖົງດຽວ',       desc: 'ທຸກຢ່າງໃນ 1 ຖົງ' },
-  { id: 'bytype',  icon: '🛍🛍',   label: 'ແຍກຕາມເມນູ',   desc: 'ແຕ່ລະເມນູ 1 ຖົງ' },
-  { id: 'each',    icon: '🛍🛍🛍', label: 'ແຍກທຸກກ້ອນ',   desc: '1 ກ້ອນ 1 ຖົງ' },
+const kip = n => (n || 0).toLocaleString('en-US') + ' ກີບ'
+const clean = n => String(n || '').replace(/\s+/g, ' ').trim()
+const sum = bag => Object.values(bag).reduce((a, b) => a + b, 0)
+const LAO = "'Noto Sans Lao', sans-serif"
+const HEAD = "'Noto Sans Lao Looped', 'Noto Sans Lao', sans-serif"
+const NUM = "'Fredoka', 'Noto Sans Lao', sans-serif"
+const CATS = [
+  { name: 'ເມນູມື້ນີ້', img: '/order/today.webp', has: () => true },
+  { name: 'ສາລາເປົາ', img: '/order/bun.webp', has: n => n.includes('ລາເປົາ') },
+  { name: 'ໝັນໂຖ', img: '/order/man.webp', has: n => /^(ໝ|ຫມ)ັນໂຖ/.test(n) },
 ]
+const CSS = `
+.op{font-family:${LAO};color:#2b1a0e;font-size:16px;line-height:1.45;-webkit-tap-highlight-color:transparent}
+.op button{font:inherit;color:inherit;border:0;background:none;padding:0;cursor:pointer;touch-action:manipulation;transition:none;transform:none}
+.op button:focus-visible{outline:3px solid #5c3a20;outline-offset:2px}
+.op .bob{animation:op-bob 4.5s ease-in-out infinite;transform-origin:60% 100%}
+@keyframes op-bob{50%{transform:translateY(-2%) rotate(-1deg)}}
+.op .cream{background:#fbf1e6 url(/order/cream.webp) center/cover}
+.op .choco{background:#241a16 url(/order/choco.webp) center/cover}
+.op .tray{overflow-x:auto;scrollbar-width:none}.op .tray::-webkit-scrollbar{display:none}
+@media (prefers-reduced-motion:reduce){.op .bob{animation:none}}`
 
 export default function OrderPage() {
-  const [step, setStep] = useState(1)
+  const [step, setStep] = useState('menu') // menu | review | ticket
   const [menus, setMenus] = useState([])
   const [prices, setPrices] = useState([])
   const [stock, setStock] = useState([])
-  // alias for clarity
-  const stockShop = stock
-  const [shopOpen, setShopOpen] = useState(true) // walkinOn flag
-  const [walkinCode, setWalkinCode] = useState('')
-  const [codeValid, setCodeValid] = useState(null) // null=checking, true=ok, false=blocked
   const [images, setImages] = useState({})
-  const [qrImage, setQrImage] = useState(null)
-  const [selected, setSelected] = useState({})
-  const [bagPacks, setBagPacks] = useState([{}])
-  const [packToast, setPackToast] = useState(null)
-  const [expandedBags, setExpandedBags] = useState(new Set())
-  const [qnum, setQnum] = useState(null)
-  const [isOnline, setIsOnline] = useState(true)
-  const [submitting, setSubmitting] = useState(false)
+  const [shopOpen, setShopOpen] = useState(true)
+  const [codeValid, setCodeValid] = useState(null)
   const [shopInfo, setShopInfo] = useState({ name: 'Basic Chinese Bun' })
   const [branches, setBranches] = useState([])
   const [loading, setLoading] = useState(true)
-  const [bagMode, setBagMode] = useState('items')
-  const [ticket, setTicket] = useState(null) // the order just sent: id, amount, items, state
-  const [payQr, setPayQr] = useState(null)
+  const [isOnline, setIsOnline] = useState(true)
+  const [bags, setBags] = useState([{}])
+  const [cur, setCur] = useState(0)
+  const [cat, setCat] = useState(0)
+  const [hero, setHero] = useState(0)
+  const [calm, setCalm] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [ticket, setTicket] = useState(null) // the order just sent
+  const [note, setNote] = useState('')
+  const touched = useRef(0), downX = useRef(null), trayRef = useRef(null), scroller = useRef(null)
 
-  // A refresh, or coming back from the bank app, must not lose the queue number.
+  // A refresh, or coming back from the bank app, must not lose the bill.
   useEffect(() => {
     const t = load(TICKET_KEY)
-    if (t?.id && Date.now() - t.at < TICKET_LIFE) { setTicket(t); setQnum(t.qnum); setStep(4); return }
+    if (t?.id && Date.now() - t.at < TICKET_LIFE) { setTicket(t); setStep('ticket'); return }
     store(TICKET_KEY, null)
     const att = load(ATTEMPT_KEY)
     if (!att?.row || !supabase) return
@@ -152,179 +163,108 @@ export default function OrderPage() {
     }).catch(() => {})
   }, [])
 
-  useEffect(() => {
-    if (!ticket) { setPayQr(null); return }
-    laoQrImage(ticket.total).then(setPayQr).catch(() => setPayQr(null))
-  }, [ticket?.id, ticket?.total])
-
-  // Follow this one order until it is handed over. One tiny row, only while
-  // the page is on screen, so it costs the database next to nothing.
+  // Follow this one bill until it is handed over. One tiny row, only while the
+  // page is on screen, so it costs the database next to nothing.
   useEffect(() => {
     if (!ticket?.id || !supabase || ['done', 'cancelled'].includes(ticket.state)) return
     let stop = false
     const check = async () => {
       if (document.hidden) return
-      const { data } = await supabase.from('orders').select('paid,status,done,cancelled,total').eq('id', ticket.id).maybeSingle()
+      const { data } = await supabase.from('orders').select('paid,status,done,cancelled,total,qnum').eq('id', ticket.id).maybeSingle()
       if (stop || !data) return
       const state = data.cancelled || data.status === 'rejected' ? 'cancelled' : data.done ? 'done' : data.paid ? 'paid' : 'wait'
       let screen = ticket.screen || null
       if (state === 'wait') screen = Date.now() - ticket.at < SCREEN_LIFE ? await takeScreen(ticket, screen, false) : null
-      if (stop || (state === ticket.state && data.total === ticket.total && screen === (ticket.screen || null))) return
-      if (state === 'done') navigator.vibrate?.([300, 150, 300])
-      const next = { ...ticket, state, screen, total: data.total }
+      const late = state === 'wait' && Date.now() - ticket.at >= SCREEN_LIFE
+      if (stop || (state === ticket.state && data.total === ticket.total && data.qnum === ticket.qnum
+        && late === !!ticket.late && screen === (ticket.screen || null))) return
+      if (state === 'done' || (state === 'paid' && ticket.state === 'wait')) navigator.vibrate?.([300, 150, 300])
+      const next = { ...ticket, state, screen, late, total: data.total, qnum: data.qnum }
       setTicket(next)
       store(TICKET_KEY, next)
     }
     check()
-    const timer = setInterval(check, 5000)
+    const timer = setInterval(check, ticket.state === 'wait' ? 3000 : 6000)
     document.addEventListener('visibilitychange', check)
     return () => { stop = true; clearInterval(timer); document.removeEventListener('visibilitychange', check) }
   }, [ticket])
 
-  // Load shop data
   useEffect(() => {
     if (!supabase) { setLoading(false); return }
     loadShopData()
     const timer = setTimeout(() => setLoading(false), 6000)
-    const channel = supabase
-      .channel('shop-walkin-realtime')
+    const channel = supabase.channel('shop-walkin-realtime')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'shop_config' }, () => loadShopData())
       .subscribe()
     return () => { supabase.removeChannel(channel); clearTimeout(timer) }
   }, [])
 
-  // Online/offline detection
   useEffect(() => {
-    const handleOnline = () => setIsOnline(true)
-    const handleOffline = () => setIsOnline(false)
-    window.addEventListener('online', handleOnline)
-    window.addEventListener('offline', handleOffline)
-    return () => {
-      window.removeEventListener('online', handleOnline)
-      window.removeEventListener('offline', handleOffline)
-    }
+    const on = () => setIsOnline(true), off = () => setIsOnline(false)
+    window.addEventListener('online', on); window.addEventListener('offline', off)
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off) }
   }, [])
 
+  // The picture at the top changes by itself, but not while someone is on it.
+  useEffect(() => {
+    const m = window.matchMedia('(prefers-reduced-motion: reduce)')
+    setCalm(m.matches)
+    if (step !== 'menu' || m.matches) return
+    const t = setInterval(() => {
+      if (!document.hidden && Date.now() - touched.current > 8000) setHero(h => 1 - h)
+    }, 6000)
+    return () => clearInterval(t)
+  }, [step])
+
+  useEffect(() => {
+    trayRef.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [cur, bags])
+
   function applyCfg(cfg) {
-    setMenus(cfg.menus ? JSON.parse(cfg.menus) : [
-      { lo: 'ຊາລາເປົາໝູສັບ', en: 'Pork Steamed Bun' },
-      { lo: 'ໝັນໂຖ Dark Chocolate', en: 'Dark Choc Mantou' },
-      { lo: 'ໝັນໂຖ Matcha', en: 'Matcha Mantou' },
-      { lo: 'ເມນູ 4', en: 'Menu 4' },
-      { lo: 'ເມນູ 5', en: 'Menu 5' },
-      { lo: 'ເມນູ 6', en: 'Menu 6' },
-      { lo: 'ເມນູ 7', en: 'Menu 7' },
-    ])
-    setPrices(cfg.prices ? JSON.parse(cfg.prices) : [15000,15000,15000,15000,15000,15000,15000])
-    setStock(cfg.stock_shop ? JSON.parse(cfg.stock_shop) : [0,0,0,0,0,0,0])
-    setImages(cfg.menu_images ? JSON.parse(cfg.menu_images) : {})
-    setQrImage(cfg.qr_image || null)
-    setShopInfo(cfg.shop_info ? JSON.parse(cfg.shop_info) : { name: 'Basic Chinese Bun' })
-    if (cfg.branches) setBranches(JSON.parse(cfg.branches))
-    if (cfg.settings) {
-      const s = JSON.parse(cfg.settings)
-      setShopOpen(s.walkinOn !== false)
-    }
+    const j = (k, d) => { try { return cfg[k] ? JSON.parse(cfg[k]) : d } catch (_) { return d } }
+    setMenus(j('menus', [])); setPrices(j('prices', [])); setStock(j('stock_shop', []))
+    setImages(j('menu_images', {})); setBranches(j('branches', []))
+    setShopInfo(j('shop_info', { name: 'Basic Chinese Bun' }))
+    setShopOpen(j('settings', {}).walkinOn !== false)
     const code = cfg.walkin_code || ''
-    setWalkinCode(code)
-    if (code) {
-      const urlCode = new URLSearchParams(window.location.search).get('c') || ''
-      setCodeValid(urlCode.toUpperCase() === code.toUpperCase())
-    } else {
-      setCodeValid(true) // no code set = open access
-    }
+    setCodeValid(!code || (new URLSearchParams(window.location.search).get('c') || '').toUpperCase() === code.toUpperCase())
   }
 
   async function loadShopData() {
-    // Load from cache instantly — avoids blank screen when Supabase is slow/sleeping
+    // The last known menu first, so a slow line never shows a blank page.
+    try { const c = load('bcb-shop-config'); if (c) { applyCfg(c); setLoading(false) } } catch (_) {}
     try {
-      const raw = localStorage.getItem('bcb-shop-config')
-      if (raw) { applyCfg(JSON.parse(raw)); setLoading(false) }
-    } catch (_) {}
-    try {
-      if (!supabase) return
       const { data, error } = await supabase.from('shop_config').select('*')
       if (error) throw error
       const cfg = {}
       data.forEach(row => { cfg[row.key] = row.value })
-      try { localStorage.setItem('bcb-shop-config', JSON.stringify(cfg)) } catch (_) {}
+      store('bcb-shop-config', cfg)
       applyCfg(cfg)
-    } catch (e) {
-      console.error('loadShopData error:', e)
-    } finally {
-      setLoading(false)
-    }
+    } catch (e) { console.error('loadShopData error:', e) }
+    finally { setLoading(false) }
   }
 
-  // In bags mode, derive selected totals from bagPacks
-  const effectiveSelected = bagMode === 'bags'
-    ? bagPacks.reduce((acc, bag) => {
-        Object.entries(bag).forEach(([idx, qty]) => {
-          if (qty > 0) acc[idx] = (acc[idx] || 0) + qty
-        })
-        return acc
-      }, {})
-    : selected
+  const all = {}
+  bags.forEach(b => Object.entries(b).forEach(([i, q]) => { all[i] = (all[i] || 0) + q }))
+  const filled = bags.filter(b => sum(b) > 0)
+  const total = Object.entries(all).reduce((s, [i, q]) => s + (prices[+i] || 0) * q, 0)
+  const over = Object.keys(all).filter(i => all[i] > (stock[i] || 0))
 
-  const totalItems = Object.values(effectiveSelected).reduce((s, q) => s + q, 0)
-  const totalPrice = Object.entries(effectiveSelected).reduce((s, [i, q]) => s + (prices[+i] || 0) * q, 0)
+  function say(t) { setNote(t); clearTimeout(say.t); say.t = setTimeout(() => setNote(''), 2600) }
 
-  function selectMenu(i) {
-    if ((stock[i] || 0) === 0) return
-    if (!selected[i]) {
-      setSelected(prev => ({ ...prev, [i]: 1 }))
-    }
-  }
-
-  function changeQty(e, i, d) {
-    e.stopPropagation()
-    const cur = selected[i] || 0
-    const max = stock[i] || 0
-    const next = Math.max(0, Math.min(max, cur + d))
-    setSelected(prev => {
-      const n = { ...prev }
-      if (next === 0) delete n[i]
-      else n[i] = next
+  function change(i, d) {
+    if (d > 0 && (all[i] || 0) >= (stock[i] || 0)) { say('ໝົດແລ້ວ ເພີ່ມບໍ່ໄດ້'); return }
+    setBags(bags.map((b, k) => {
+      if (k !== cur) return b
+      const n = { ...b, [i]: (b[i] || 0) + d }
+      if (n[i] <= 0) delete n[i]
       return n
-    })
+    }))
   }
 
-  function showPackToast(msg) {
-    setPackToast(msg)
-    setTimeout(() => setPackToast(null), 2000)
-  }
-
-  function addItemToBag(n, idx) {
-    if (bagMode === 'bags') {
-      const totalPackedForItem = bagPacks.reduce((s, b) => s + (b[+idx] || 0), 0)
-      if (totalPackedForItem >= (stock[+idx] || 0)) {
-        showPackToast('ໝົດ · Out of stock')
-        return
-      }
-    } else {
-      const itemOrdered = selected[idx] || 0
-      const itemPackedTotal = bagPacks.reduce((s, b) => s + (b[idx] || 0), 0)
-      if (itemPackedTotal >= itemOrdered) {
-        showPackToast('ຄົບແລ້ວ · Order limit reached')
-        return
-      }
-    }
-    setBagPacks(prev => {
-      const a = prev.map(b => ({ ...b }))
-      a[n] = { ...a[n], [idx]: (a[n][idx] || 0) + 1 }
-      return a
-    })
-  }
-
-  function removeItemFromBag(n, idx) {
-    setBagPacks(prev => {
-      const a = prev.map(b => ({ ...b }))
-      const cur = a[n][idx] || 0
-      if (cur <= 1) delete a[n][idx]
-      else a[n][idx] = cur - 1
-      return a
-    })
-  }
+  const toTop = () => { try { scroller.current.scrollTop = 0 } catch (_) {} }
+  function newBag() { setBags([...filled, {}]); setCur(filled.length); setCat(0); setStep('menu'); setTimeout(toTop) }
+  const bagText = bag => Object.entries(bag).map(([i, q]) => `${clean(menus[+i]?.lo)} ×${q}`).join(', ')
 
   // Writes the bill, or picks up the one an earlier try already wrote.
   async function send(att, bill) {
@@ -350,19 +290,18 @@ export default function OrderPage() {
   async function openTicket(att, bill) {
     const paid = await settleAmount(bill)
     const screen = await takeScreen(bill, null, true)
-    const t = { id: bill.id, qnum: bill.qnum, total: paid.total, off: paid.discount, state: 'wait', screen, at: att.at, items: att.items, bags: att.bags }
+    const t = { id: bill.id, qnum: bill.qnum, total: paid.total, state: 'wait', screen, at: att.at, deltas: att.deltas, packs: att.packs, bags: att.bags }
     store(TICKET_KEY, t)
     store(ATTEMPT_KEY, null)
     setTicket(t)
-    setQnum(t.qnum)
-    setStep(4)
+    setStep('ticket')
   }
 
   async function submitOrder() {
-    if (bagPacks.every(b => !Object.keys(b).length)) return
-    setSubmitting(true)
+    if (!filled.length || busy) return
+    setBusy(true)
     try {
-      const key = JSON.stringify(bagPacks) + JSON.stringify(effectiveSelected)
+      const key = JSON.stringify(filled)
       const old = load(ATTEMPT_KEY)
       if (old?.row) {
         const bill = await within(8000, findBill(old))
@@ -370,802 +309,265 @@ export default function OrderPage() {
         store(ATTEMPT_KEY, null)
         await giveBack(old)
       }
-      const nextQ = await nextWalkinQnum()
-
-      const items = Object.entries(effectiveSelected).map(([i, qty]) => ({
-        menuIdx: +i,
-        name: menus[+i]?.lo || '',
-        qty,
-        price: prices[+i] || 0,
-        sub: (prices[+i] || 0) * qty,
+      const items = Object.entries(all).map(([i, qty]) => ({
+        menuIdx: +i, name: menus[+i]?.lo || '', qty, price: prices[+i] || 0, sub: (prices[+i] || 0) * qty,
       }))
-      // Anything ordered but never put in a bag would otherwise appear on no
-      // packing list at all, so the kitchen packs short. Show the remainder.
-      const bagged = bagPacks.reduce((acc, bag) => {
-        Object.entries(bag).forEach(([idx, qty]) => { if (qty > 0) acc[idx] = (acc[idx] || 0) + qty })
-        return acc
-      }, {})
-      const leftover = Object.entries(effectiveSelected)
-        .map(([i, q]) => [i, q - (bagged[i] || 0)])
-        .filter(([, short]) => short > 0)
-        .map(([i, short]) => `${menus[+i]?.lo || ''} ×${short}`)
-        .join(', ')
-      const groups = bagPacks.map(bagText).filter(Boolean).map((t, i) => `ຖົງ ${i + 1}: ${t}`)
-      if (leftover) groups.push(`⚠️ ຍັງບໍ່ໄດ້ແຍກຖົງ: ${leftover}`)
-      const packingLabel = groups.join(' | ')
+      const groups = filled.map((b, i) => `ຖົງ ${i + 1}: ${bagText(b)}`)
 
       // Take the buns off the shelf before writing the order, and let the
-      // database decide. The stock this page is showing was read when it
-      // loaded; with a queue at the counter it is out of date by the time
-      // anyone taps, so several people could each be told the last three were
-      // still there. take_stock checks under a row lock and refuses the whole
-      // order rather than handing out buns that are already gone.
-      const { data: taken, error: takeErr } = await supabase.rpc('take_stock', {
-        p_key: 'stock_shop', p_deltas: effectiveSelected,
-      })
+      // database decide: the count on this page may be minutes old.
+      const { data: taken, error: takeErr } = await supabase.rpc('take_stock', { p_key: 'stock_shop', p_deltas: all })
       if (takeErr) throw takeErr
-      if (!taken?.ok) {
-        if (Array.isArray(taken?.stock)) setStock(taken.stock)
-        const soldOut = Object.entries(taken?.short || {})
-          .map(([i, left]) => `${menus[+i]?.lo || ''} (ເຫຼືອ ${left})`)
-          .join('\n')
-        alert(`ຂໍອະໄພ ເມນູນີ້ຫາກໍ່ໝົດພໍດີ:\n${soldOut}\n\nກະລຸນາເລືອກໃໝ່`)
-        setStep(2)
-        return
-      }
-      if (Array.isArray(taken.stock)) setStock(taken.stock)
+      if (Array.isArray(taken?.stock)) setStock(taken.stock)
+      if (!taken?.ok) { say('ຂໍອະໄພ ບາງເມນູຫາກໍ່ໝົດ ກະລຸນາແກ້ກ່ອນ'); return }
 
       const att = {
-        key, at: Date.now(), deltas: effectiveSelected, bags: groups.join(' / '),
-        items: items.map(({ name, qty }) => ({ name, qty })),
+        key, at: Date.now(), deltas: all, packs: filled, bags: groups,
         row: {
-          qnum: nextQ,
-          type: 'walkin',
-          status: 'pending',
-          items: JSON.stringify(items),
-          total: totalPrice,
-          bag_type: null,
-          bag_label: packingLabel,
-          done: false,
-          cancelled: false,
+          qnum: unpaidKey(), type: 'walkin', status: 'pending', items: JSON.stringify(items),
+          total: total - 10, discount: 10, discount_reason: SELF_MARK,
+          bag_type: null, bag_label: groups.join(' | '), done: false, cancelled: false,
         },
       }
       store(ATTEMPT_KEY, att)
       await send(att, null)
     } catch (e) {
       console.error('submitOrder error:', e)
-      alert(/fetch|network|load failed/i.test(e.message || '')
-        ? 'ເນັດຂັດຂ້ອງ ຍັງບໍ່ຮູ້ວ່າສົ່ງໄດ້ບໍ\nກະລຸນາກົດສົ່ງອີກຄັ້ງ ລະບົບຈະບໍ່ສ້າງບິນຊ້ຳ'
-        : '❌ ເກີດບັນຫາ: ' + (e.message || 'unknown'))
-    } finally {
-      setSubmitting(false)
-    }
+      alert(/fetch|network|load failed|timeout/i.test(e.message || '')
+        ? 'ເນັດຂັດຂ້ອງ ຍັງບໍ່ຮູ້ວ່າສົ່ງໄດ້ບໍ\nກະລຸນາກົດສັ່ງອີກຄັ້ງ ລະບົບຈະບໍ່ສ້າງບິນຊ້ຳ'
+        : 'ສົ່ງບໍ່ໄດ້ ກະລຸນາກົດສັ່ງອີກຄັ້ງ')
+    } finally { setBusy(false) }
   }
 
-  function resetOrder() {
-    if (ticket?.state === 'wait' && !window.confirm(`ຄິວ ${String(ticket.qnum).padStart(4, '0')} ຍັງບໍ່ຈ່າຍ. ຈະສັ່ງໃໝ່ບໍ?`)) return
+  function restart(packs) {
     store(TICKET_KEY, null)
     setTicket(null)
-    setSelected({})
-    setBagPacks([{}])
-    setQnum(null)
-    setStep(1)
+    setBags(packs?.length ? packs : [{}])
+    setCur(0); setCat(0)
+    setStep(packs?.length ? 'review' : 'menu')
   }
 
-  function handleQuickBag(id) {
-    if (id === 'single') {
-      const bag = {}
-      Object.entries(selected).forEach(([idx, qty]) => { bag[idx] = qty })
-      setBagPacks([bag])
-    } else if (id === 'bytype') {
-      const packs = Object.entries(selected).map(([idx, qty]) => ({ [idx]: qty }))
-      setBagPacks(packs.length ? packs : [{}])
-    } else {
-      const packs = []
-      Object.entries(selected).forEach(([idx, qty]) => {
-        for (let i = 0; i < qty; i++) packs.push({ [idx]: 1 })
-      })
-      setBagPacks(packs.length ? packs : [{}])
-    }
-    setStep(3)
+  async function editBill() {
+    if (!window.confirm('ຖ້າໂອນແລ້ວ ຢ່າກົດແກ້.\nຍັງບໍ່ໄດ້ໂອນ ແລະ ຢາກແກ້ລາຍການບໍ?')) return
+    try {
+      if (await dropBill(ticket)) { await loadShopData(); restart(ticket.packs) } else setTicket({ ...ticket })
+    } catch (_) { alert('ເນັດຂັດຂ້ອງ ກະລຸນາລອງໃໝ່') }
   }
 
-  function bagText(bag) {
-    return Object.entries(bag)
-      .filter(([, qty]) => qty > 0)
-      .map(([idx, qty]) => `${menus[+idx]?.lo || ''} ×${qty}`)
-      .join(', ')
-  }
-
-  const totalOrdered = Object.values(selected).reduce((s, v) => s + v, 0)
-  const totalPacked = bagPacks.reduce((s, bag) => s + Object.values(bag).reduce((ss, v) => ss + v, 0), 0)
-
-  const bagLabel = bagPacks
-    .map(bagText)
-    .filter(Boolean)
-    .map((t, i) => `ຖົງ ${i + 1}: ${t}`)
-    .join(' / ')
-  const selectedItems = Object.entries(effectiveSelected).map(([i, qty]) => ({
-    name: menus[+i]?.lo || '',
-    qty,
-    sub: (prices[+i] || 0) * qty,
-  }))
-
-  if (codeValid === false && step !== 4) return (
-    <div className="min-h-dvh flex flex-col items-center justify-center px-6" style={{ background: '#3d1f0a' }}>
-      <div className="text-center flex flex-col items-center gap-4">
-        <div className="text-5xl">🔐</div>
-        <div className="font-serif text-2xl font-black" style={{ color: '#fdf6ee' }}>ລິ້ງໝົດອາຍຸແລ້ວ</div>
-        <div className="text-sm font-bold text-center max-w-xs" style={{ color: 'rgba(253,246,238,0.65)' }}>
-          ກະລຸນາໃຊ້ QR Code ທີ່ຢູ່ໜ້າຮ້ານ<br />ຫຼືຕິດຕໍ່ Staff ເພື່ອຂໍລິ້ງໃໝ່
-        </div>
-        <div className="text-xs font-bold px-4 py-2 rounded-full" style={{ background: 'rgba(255,255,255,0.08)', color: 'rgba(253,246,238,0.4)' }}>
-          Link expired · Please use in-store QR
-        </div>
+  const shell = kids => (
+    <div className="op" style={{ height: '100dvh', background: '#fff' }}>
+      <link rel="stylesheet" precedence="default" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Lao:wght@400;600;800&family=Noto+Sans+Lao+Looped:wght@600;800&family=Fredoka:wght@600;700&display=swap" />
+      <style>{CSS}</style>
+      <div style={{ position: 'relative', height: '100%', maxWidth: 480, margin: '0 auto', overflow: 'hidden', background: '#fff' }}>
+        {!isOnline && <div role="alert" style={{ position: 'absolute', zIndex: 9, top: 0, left: 0, right: 0, padding: 8, textAlign: 'center', fontWeight: 800, background: '#b3261e', color: '#fff' }}>ບໍ່ມີອິນເຕີເນັດ</div>}
+        {kids}
+        {note && <div role="status" style={{ position: 'absolute', zIndex: 8, left: 16, right: 16, bottom: 190, padding: '14px 16px', borderRadius: 16, textAlign: 'center', fontSize: 18, fontWeight: 800, background: '#b3261e', color: '#fff' }}>{note}</div>}
       </div>
     </div>
   )
+  const col = { height: '100%', display: 'flex', flexDirection: 'column' }
+  const mid = { flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'safe center', gap: 16, padding: '20px 24px 12px' }
+  const h1 = { margin: 0, fontSize: 27, lineHeight: 1.4, fontWeight: 800, fontFamily: HEAD }
+  const dark = { background: '#2b1a0e', color: '#fff', fontWeight: 800 }
 
-  if (loading) return (
-    <div className="min-h-dvh flex flex-col items-center justify-center" style={{ background: '#3d1f0a' }}>
-      <div className="flex flex-col items-center gap-6">
-        <div className="w-16 h-16 rounded-full border-4 animate-spin"
-          style={{ borderColor: 'rgba(253,246,238,0.15)', borderTopColor: '#fdf6ee' }} />
-        <div className="text-center">
-          <div className="flex items-center gap-2 justify-center">
-            <img src="/logo.jpg" alt="logo" className="w-7 h-7 rounded-full object-cover" />
-            <span className="font-serif text-xl font-black" style={{ color: '#fdf6ee' }}>Basic Chinese Bun</span>
-          </div>
-          <div className="text-sm font-bold mt-2" style={{ color: 'rgba(253,246,238,0.5)' }}>ກຳລັງໂຫຼດ...</div>
-        </div>
-      </div>
-    </div>
-  )
-
-  if (!supabase) return (
-    <div className="min-h-screen flex items-center justify-center" style={{ background: 'var(--cream)' }}>
-      <div className="text-sm font-bold text-center px-6" style={{ color: 'var(--brown)' }}>
-        ບໍ່ສາມາດເຊື່ອມຕໍ່ຖານຂໍ້ມູນໄດ້<br/>ກະລຸນາລອງໃໝ່ອີກຄັ້ງ
-      </div>
-    </div>
-  )
-
-  return (
-    <div
-      className={`flex flex-col${step !== 3 ? ' overflow-hidden h-dvh' : ' min-h-dvh'}`}
-      style={{ background: 'var(--cream)' }}
-    >
-      {/* Offline banner */}
-      {!isOnline && (
-        <div className="bg-red-700 text-white text-center py-2 text-sm font-black">
-          ⚠ ບໍ່ມີອິນເຕີເນັດ · Offline
-        </div>
-      )}
-      {/* Closed overlay — covers entire screen when walk-in is OFF */}
-      {!shopOpen && step !== 4 && (
-        <ClosedOverlay
-          shopInfo={shopInfo}
-          branches={branches}
-          subtitle="ບໍ່ຮັບ Walk-in ໃນຕອນນີ້"
-        />
-      )}
-
-      {/* ─── STEP 1: Menu ─── */}
-      {step === 1 && (
-        <>
-          <div className="sticky top-0 z-10 relative text-center py-4" style={{ background: 'var(--brown)' }}>
-            <div className="font-serif text-xl font-black" style={{ color: 'var(--cream)' }}>
-              {shopInfo.name}
+  // ─── The bill: pay at the tablet, then the queue number ───
+  if (step === 'ticket' && ticket) {
+    const { state, screen, late } = ticket
+    if (state === 'wait') return shell(
+      <div className="choco" style={{ ...col, color: '#fff', textAlign: 'center' }}>
+        <div style={mid} role="status">
+          {screen ? <>
+            <h1 style={h1}>ໄປສະແກນຈ່າຍ<br />ຢູ່ແທັບເລັດໜ້າຮ້ານ</h1>
+            <div aria-hidden="true" style={{ width: 290, maxWidth: '100%', boxSizing: 'border-box', border: '8px solid #0f0906', borderRadius: 26, background: '#fbf1e6', padding: 12, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, color: '#75543f', fontSize: 34, fontWeight: 800, boxShadow: '0 0 0 2px #59443a' }}>
+              {SCREENS.map(n => <div key={n} style={{ height: 'min(96px, 11dvh)', borderRadius: 14, display: 'grid', placeItems: 'center', background: n === screen ? '#f3b64c' : '#ecdcc5', ...(n === screen && { color: '#2b1a0e', fontSize: 'min(72px, 8.5dvh)', lineHeight: 1 }) }}>{n}</div>)}
             </div>
-            <div className="text-xs mt-1 tracking-widest uppercase" style={{ color: 'rgba(253,246,238,0.55)' }}>
-              ເລືອກເມນູ · Walk-in
-            </div>
-            <a href="/contact"
-              className="absolute right-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center active:scale-95 transition-all"
-              style={{ background: 'rgba(253,246,238,0.15)', color: 'var(--cream)' }}>
-              <svg viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
-                <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/>
-              </svg>
-            </a>
+            <div style={{ fontSize: 34, lineHeight: 1.2, fontWeight: 800, color: '#f3cf8f' }}>QR ເບີ <span data-screen>{screen}</span></div>
+          </> : late ? <>
+            <h1 style={h1}>ໝົດເວລາຈ່າຍແລ້ວ</h1>
+            <div style={{ fontSize: 18, color: '#ecdcc5' }}>ຖ້າໂອນແລ້ວ ກະລຸນາແຈ້ງພະນັກງານ</div>
+          </> : <>
+            <h1 style={h1}>ລໍຖ້າ QR ຫວ່າງ</h1>
+            <div style={{ fontSize: 18, color: '#ecdcc5' }}>ມີຄົນກຳລັງຈ່າຍຢູ່ ເບີ QR ຈະຂຶ້ນຢູ່ໜ້ານີ້ເອງ</div>
+          </>}
+          <div>
+            <div data-amount style={{ fontSize: 44, lineHeight: 1.15, fontWeight: 700, fontFamily: NUM }}>{kip(ticket.total)}</div>
+            <div style={{ fontSize: 16, marginTop: 4, color: '#ecdcc5' }}>ຮັບສະເພາະເງິນໂອນ</div>
           </div>
+        </div>
+        <div style={{ padding: '0 20px calc(18px + env(safe-area-inset-bottom))' }}>
+          {!late && <div style={{ fontSize: 18, fontWeight: 600, color: '#ecdcc5', marginBottom: 12 }}>ຈ່າຍແລ້ວ ເລກຄິວຈະຂຶ້ນຢູ່ໜ້ານີ້</div>}
+          <button onClick={editBill} style={{ width: '100%', minHeight: 50, borderRadius: 16, border: '1.5px solid #8d7361', color: '#ecdcc5', fontSize: 16, fontWeight: 600 }}>{late ? 'ສັ່ງໃໝ່' : 'ແກ້ລາຍການ'}</button>
+        </div>
+      </div>
+    )
+    const off = state === 'cancelled', ready = state === 'done'
+    return shell(
+      <div style={{ ...col, background: off ? '#8f2a21' : '#4f6b3a', color: '#fff', textAlign: 'center' }}>
+        <div style={mid} role="status">
+          {off ? <>
+            <h1 style={{ ...h1, fontSize: 32 }}>ບິນນີ້ຍົກເລີກແລ້ວ</h1>
+            <div style={{ fontSize: 18 }}>ຖ້າໂອນແລ້ວ ກະລຸນາແຈ້ງພະນັກງານ</div>
+          </> : <>
+            <svg aria-hidden="true" width="112" height="112" viewBox="0 0 112 112" fill="none"><circle cx="56" cy="56" r="56" fill="#fff" /><path d="M32 58l17 17 32-36" stroke="#4f6b3a" strokeWidth="10" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            <h1 style={{ ...h1, fontSize: 34 }}>{ready ? 'ມາຮັບໄດ້ເລີຍ' : 'ຈ່າຍແລ້ວ'}</h1>
+            <div style={{ fontSize: 18 }}>{ready ? 'ເລກຄິວຂອງທ່ານ' : 'ລໍຖ້າເອີ້ນຄິວ'}</div>
+            <div data-queue style={{ fontSize: 96, lineHeight: 1, fontWeight: 700, fontFamily: NUM }}>{ticket.qnum > 0 ? String(ticket.qnum).padStart(4, '0') : ''}</div>
+          </>}
+        </div>
+        <div className="cream" style={{ color: '#2b1a0e', borderRadius: '30px 30px 0 0', padding: '20px 20px calc(20px + env(safe-area-inset-bottom))', textAlign: 'left' }}>
+          <div style={{ fontSize: 15, color: '#6b4a33', marginBottom: 14, maxHeight: 88, overflowY: 'auto', whiteSpace: 'pre-line' }}>{[].concat(ticket.bags || []).join('\n')}</div>
+          <button onClick={() => restart(off ? ticket.packs : null)} style={{ ...dark, width: '100%', height: 56, borderRadius: 18, fontSize: 17 }}>{off ? 'ສັ່ງໃໝ່' : 'ສັ່ງເພີ່ມ'}</button>
+        </div>
+      </div>
+    )
+  }
 
-          <div className="flex-1 overflow-y-auto p-4">
-            {/* Mode toggle */}
-            <div className="flex gap-1.5 mb-4 rounded-2xl p-1.5" style={{ background: 'var(--cream2)', border: '2px solid #e8d5c0' }}>
-              {[
-                { id: 'items', label: '🛒 ເລືອກເມນູກ່ອນ' },
-                { id: 'bags', label: '🛍 ຈັດຖົງກ່ອນ' },
-              ].map(m => (
-                <button key={m.id}
-                  onClick={() => { setBagMode(m.id); if (m.id === 'bags') { setSelected({}); setBagPacks([{}]) } }}
-                  className="flex-1 py-2 rounded-xl text-xs font-black transition-all"
-                  style={{
-                    background: bagMode === m.id ? 'var(--brown)' : 'transparent',
-                    color: bagMode === m.id ? 'var(--cream)' : 'var(--gray3)',
-                  }}>
-                  {m.label}
+  const plain = (title, text) => shell(<div className="choco" style={{ ...col, color: '#fff', textAlign: 'center' }}><div style={mid}><img src="/logo.jpg" alt="" style={{ width: 84, height: 84, borderRadius: '50%', objectFit: 'cover' }} /><h1 style={h1}>{title}</h1><div style={{ fontSize: 17, color: '#ecdcc5' }}>{text}</div></div></div>)
+  if (codeValid === false) return plain('ລິ້ງໝົດອາຍຸແລ້ວ', 'ກະລຸນາສະແກນ QR ຢູ່ໜ້າຮ້ານ')
+  if (loading) return plain('Basic Chinese Bun', 'ກຳລັງໂຫຼດ...')
+  if (!menus.length) return plain('ໂຫຼດເມນູບໍ່ໄດ້', 'ກະລຸນາກວດອິນເຕີເນັດ ແລ້ວເປີດໃໝ່')
+  if (!shopOpen) return <ClosedOverlay shopInfo={shopInfo} branches={branches} subtitle="ບໍ່ຮັບ Walk-in ໃນຕອນນີ້" />
+
+  const menu = menus.map((m, i) => ({ i, name: clean(m.lo), img: images[i], price: prices[i] || 0, left: stock[i] || 0, qty: bags[cur]?.[i] || 0 }))
+  const Pic = ({ m, size, r }) => m?.img
+    ? <img src={m.img} alt="" style={{ display: 'block', width: size, height: size, borderRadius: r, objectFit: 'cover' }} />
+    : <span style={{ display: 'block', width: size, height: size, borderRadius: r, background: '#f6ead7' }} />
+
+  // ─── Is it right? ───
+  if (step === 'review') return shell(
+    <div style={col}>
+      <h1 style={{ ...h1, padding: '20px 18px 12px' }}>ຖືກຕ້ອງແລ້ວບໍ?</h1>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '3px 16px 14px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {bags.map((b, k) => (
+          <div key={k} data-bag={k + 1} style={{ flex: 'none', borderRadius: 22, background: '#fff', boxShadow: '0 0 0 2px #eadccb', padding: '12px 16px 14px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 22, fontWeight: 800 }}>ຖົງ {k + 1}</span>
+              <button onClick={() => { setCur(k); setCat(0); setStep('menu') }} aria-label={`ແກ້ ຖົງ ${k + 1}`} style={{ height: 46, padding: '0 20px', borderRadius: 23, background: '#f6eee2', fontSize: 17, fontWeight: 800 }}>ແກ້</button>
+            </div>
+            {Object.entries(b).map(([i, q]) => (
+              <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 10 }}>
+                <Pic m={menu[i]} size={60} r={14} />
+                <span style={{ flex: 1, minWidth: 0, fontSize: 18, lineHeight: 1.3, fontWeight: 600 }}>{menu[i]?.name}
+                  {over.includes(i) && <span style={{ display: 'block', fontSize: 15, fontWeight: 800, color: '#b3261e' }}>{stock[i] > 0 ? `ເຫຼືອແຕ່ ${stock[i]}` : 'ໝົດແລ້ວ'}</span>}</span>
+                <span style={{ fontSize: 24, fontWeight: 800 }}>×{q}</span>
+              </div>
+            ))}
+          </div>
+        ))}
+        <button onClick={newBag} style={{ flex: 'none', width: '100%', height: 68, borderRadius: 22, background: '#f6eee2', fontSize: 20, fontWeight: 800 }}>+ ຖົງໃໝ່</button>
+      </div>
+      <div style={{ padding: '12px 16px calc(18px + env(safe-area-inset-bottom))', borderTop: '1.5px dashed #e6d8c3' }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', padding: '0 4px 10px' }}>
+          <span style={{ fontSize: 19, fontWeight: 800 }}>ລວມ</span>
+          <span style={{ fontSize: 30, lineHeight: 1.2, fontWeight: 700, fontFamily: NUM }}>{kip(total)}</span>
+        </div>
+        <button onClick={submitOrder} disabled={busy || over.length > 0} style={{ ...dark, width: '100%', height: 72, borderRadius: 22, fontSize: 24, opacity: busy || over.length ? 0.55 : 1 }}>{busy ? 'ກຳລັງສົ່ງ...' : 'ສັ່ງເລີຍ'}</button>
+      </div>
+    </div>
+  )
+
+  // ─── Menu, with the bags at the bottom ───
+  const shown = menu.filter(m => CATS[cat].has(m.name)).sort((a, b) => (a.left > 0 ? 0 : 1) - (b.left > 0 ? 0 : 1) || a.i - b.i)
+  const heroes = [menu.find(m => /ໝູສັບ/.test(m.name)), menu.find(m => /dark chocolate$/i.test(m.name))]
+  const hot = heroes[hero], heroOn = heroes[0] && heroes[1]
+  const layer = (n, away) => {
+    const on = hero === n, how = on ? '.66s cubic-bezier(.22,1,.36,1) .35s' : '.5s ease-in'
+    return { opacity: on ? 1 : 0, transform: on || calm ? 'none' : away, transition: calm ? 'none' : `opacity ${how}, transform ${how}` }
+  }
+  const btn = { height: 46, borderRadius: 13, fontSize: 16 }
+  return shell(<>
+    <div ref={scroller} style={{ height: '100%', overflowY: 'auto', paddingBottom: filled.length ? 190 : 30, boxSizing: 'border-box' }}>
+      {heroOn ? (
+        <div role="group" aria-label="ເມນູແນະນຳ"
+          onPointerDown={e => { downX.current = e.clientX; touched.current = Date.now() }}
+          onPointerUp={e => { if (downX.current != null && Math.abs(e.clientX - downX.current) > 40) setHero(1 - hero); downX.current = null }}
+          style={{ position: 'relative', height: 286, borderRadius: '0 0 34px 34px', overflow: 'hidden', touchAction: 'pan-y', userSelect: 'none', color: hero ? '#fff8ee' : '#2b1a0e', transition: 'color .35s', boxShadow: '0 10px 22px -14px rgba(70,40,15,.6)' }}>
+          <div className="cream" style={{ position: 'absolute', inset: 0 }} />
+          <div className="choco" style={{ position: 'absolute', inset: 0, ...layer(1, 'none') }} />
+          <div style={{ position: 'absolute', right: 8, bottom: -8, ...layer(0, 'scale(.94)') }}><img className="bob" src="/order/hand.webp" alt="" draggable="false" style={{ display: 'block', width: 186, height: 'auto' }} /></div>
+          <div style={{ position: 'absolute', right: 0, bottom: -52, ...layer(1, 'scale(1.06)') }}><img className="bob" src="/order/handc.webp" alt="" draggable="false" style={{ display: 'block', width: 182, height: 'auto' }} /></div>
+          <div style={{ position: 'absolute', left: 16, top: 14, display: 'flex', alignItems: 'center', gap: 10 }}>
+            <img src="/logo.jpg" alt="" style={{ width: 46, height: 46, borderRadius: '50%', objectFit: 'cover', boxShadow: '0 0 0 3px #fffaf2, 0 4px 10px rgba(70,40,15,.35)' }} />
+            <div><h1 style={{ margin: 0, fontSize: 18, lineHeight: 1.3, fontWeight: 700, fontFamily: NUM }}>Basic Chinese Bun</h1><div style={{ fontSize: 14, opacity: 0.8 }}>ສັ່ງຢູ່ຮ້ານ · ສາຂາສີເມືອງ</div></div>
+          </div>
+          <div style={{ position: 'absolute', left: 18, top: 92, width: 190 }}>
+            <div style={{ display: 'grid', fontSize: 22, lineHeight: 1.35, fontWeight: 800, fontFamily: HEAD }}>
+              <span aria-hidden={hero !== 0} style={{ gridArea: '1/1', alignSelf: 'end', ...layer(0, 'translateY(16%)') }}>ສາລາເປົາໝູສັບ</span>
+              <span aria-hidden={hero !== 1} style={{ gridArea: '1/1', alignSelf: 'end', ...layer(1, 'translateY(16%)') }}>ໝັນໂຖ<br />Dark Chocolate</span>
+            </div>
+            <div style={{ display: 'inline-grid', margin: '4px 0 12px -4px', fontSize: 26, lineHeight: 1.2, fontWeight: 700, fontFamily: NUM }}>
+              {heroes.map((m, n) => <span key={n} aria-hidden={hero !== n} style={{ gridArea: '1/1', padding: '0 4px', background: `linear-gradient(transparent 62%, ${n ? '#8a5a34' : '#f3cf8f'} 62%)`, ...layer(n, 'translateY(16%)') }}>{kip(m.price)}</span>)}
+            </div>
+            <div><button data-hero onClick={() => change(hot.i, 1)} disabled={!hot.left} style={{ height: 48, padding: '0 22px', borderRadius: 24, fontWeight: 800, background: hero ? '#fff6eb' : '#2b1a0e', color: hero ? '#2b1a0e' : '#fff', opacity: hot.left ? 1 : 0.6, boxShadow: '0 8px 16px -8px rgba(60,35,15,.7)' }}>{hot.left ? `ໃສ່ຖົງ ${cur + 1}` : 'ໝົດ'}</button></div>
+          </div>
+          <div aria-hidden="true" style={{ position: 'absolute', right: 16, bottom: 14, display: 'flex', gap: 5, padding: '4px 6px', borderRadius: 99, background: 'rgba(0,0,0,.22)' }}>
+            {[0, 1].map(n => <span key={n} style={{ width: hero === n ? 16 : 6, height: 6, borderRadius: 99, background: '#fff8ee', transition: 'width .3s' }} />)}
+          </div>
+        </div>
+      ) : (
+        <div className="cream" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: 16 }}><img src="/logo.jpg" alt="" style={{ width: 46, height: 46, borderRadius: '50%', objectFit: 'cover' }} /><h1 style={{ margin: 0, fontSize: 20, fontWeight: 700, fontFamily: NUM }}>Basic Chinese Bun</h1></div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10, padding: '16px 16px 0' }}>
+        {CATS.map((c, k) => (
+          <button key={k} onClick={() => setCat(k)} aria-pressed={cat === k} style={{ height: 96, borderRadius: 18, background: cat === k ? '#2b1a0e' : '#f6eee2', color: cat === k ? '#fff' : '#2b1a0e', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 4, fontSize: 15, fontWeight: 800 }}>
+            <span style={{ width: 54, height: 54, borderRadius: '50%', background: cat === k ? '#fffaf2' : 'transparent', display: 'grid', placeItems: 'center' }}><img src={c.img} alt="" style={{ width: 44, height: 44, objectFit: 'contain' }} /></span>
+            <span>{c.name}</span>
+          </button>
+        ))}
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, padding: '18px 18px 10px' }}>
+        <h2 style={{ margin: 0, fontSize: 21, fontWeight: 800, fontFamily: HEAD }}>{CATS[cat].name}</h2>
+        <span style={{ fontSize: 14, fontWeight: 600, color: '#75543f' }}>{shown.length} ລາຍການ</span>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12, padding: '0 16px' }}>
+        {shown.map(m => (
+          <div key={m.i} data-menu={m.i} style={{ display: 'flex', flexDirection: 'column', borderRadius: 20, overflow: 'hidden', background: '#fff', boxShadow: '0 0 0 1.5px #f0e3d0, 0 12px 22px -16px rgba(70,40,15,.55)' }}>
+            {m.img ? <img src={m.img} alt="" loading="lazy" style={{ display: 'block', width: '100%', aspectRatio: '1', objectFit: 'cover', filter: m.left ? 'none' : 'grayscale(1) opacity(.55)' }} /> : <div style={{ aspectRatio: '1', background: '#f6ead7' }} />}
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '10px 11px 12px' }}>
+              <div style={{ fontSize: 16, lineHeight: 1.35, fontWeight: 800, flex: 1 }}>{m.name}</div>
+              {m.left > 0 && <div style={{ alignSelf: 'flex-start', marginTop: 6, padding: '2px 10px', borderRadius: 99, background: '#f6ead7', color: '#6b4a33', fontSize: 13, fontWeight: 600 }}>ເຫຼືອ {m.left}</div>}
+              <div style={{ margin: '6px 0 8px', fontSize: 20, lineHeight: 1.2, fontWeight: 700, fontFamily: NUM }}>{kip(m.price)}</div>
+              {m.qty ? (
+                <div style={{ ...btn, boxSizing: 'border-box', border: '1.5px solid #2b1a0e', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', alignItems: 'center' }}>
+                  <button onClick={() => change(m.i, -1)} aria-label="ຫຼຸດ 1" style={{ height: 43, fontSize: 24, fontWeight: 600 }}>−</button>
+                  <span style={{ textAlign: 'center', fontSize: 19, fontWeight: 800 }}>{m.qty}</span>
+                  <button onClick={() => change(m.i, 1)} aria-label="ເພີ່ມ 1" style={{ height: 43, fontSize: 24, fontWeight: 600 }}>+</button>
+                </div>
+              ) : m.left
+                ? <button onClick={() => change(m.i, 1)} aria-label={`ໃສ່ຖົງ ${m.name}`} style={{ ...dark, ...btn, width: '100%' }}>ໃສ່ຖົງ {cur + 1}</button>
+                : <div style={{ ...btn, display: 'grid', placeItems: 'center', background: '#efe7dc', color: '#75543f', fontWeight: 800 }}>ໝົດ</div>}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+
+    {filled.length > 0 && (
+      <div data-traybox style={{ position: 'absolute', left: 0, right: 0, bottom: 0, background: '#fff', borderRadius: '26px 26px 0 0', boxShadow: '0 -8px 26px -8px rgba(40,22,10,.35)', padding: '6px 0 calc(16px + env(safe-area-inset-bottom))' }}>
+        <div style={{ display: 'flex', gap: 10, paddingRight: 16 }}>
+          <div ref={trayRef} className="tray" style={{ flex: '0 1 auto', minWidth: 0 }}>
+            <div style={{ display: 'flex', gap: 10, width: 'max-content', padding: '7px 0 0 16px' }}>
+              {bags.map((b, k) => (
+                <button key={k} data-tab={k + 1} onClick={() => setCur(k)} aria-pressed={k === cur} style={{ display: 'flex', alignItems: 'center', gap: 8, height: 62, boxSizing: 'border-box', padding: '0 10px 0 14px', borderRadius: 18, background: '#fff', border: k === cur ? '3px solid #2b1a0e' : '2px solid #eadccb' }}>
+                  <span style={{ fontSize: 17, fontWeight: 800, paddingRight: 2 }}>ຖົງ {k + 1}</span>
+                  {Object.entries(b).map(([i, q]) => (
+                    <span key={i} style={{ position: 'relative' }}><Pic m={menu[i]} size={42} r={11} />
+                      {q > 1 && <span style={{ position: 'absolute', right: -4, top: -6, minWidth: 21, height: 21, boxSizing: 'border-box', padding: '0 4px', borderRadius: 11, background: '#5c3a20', color: '#fff', fontSize: 13, lineHeight: '21px', fontWeight: 800 }}>{q}</span>}</span>
+                  ))}
+                  {!sum(b) && <span style={{ width: 42, height: 42, boxSizing: 'border-box', borderRadius: 11, border: '2px dashed #cdb596' }} />}
                 </button>
               ))}
             </div>
-
-            {bagMode === 'bags' ? (
-              <div className="flex flex-col items-center justify-center py-10 px-4 text-center">
-                <div className="text-5xl mb-4">🛍</div>
-                <div className="font-black text-base mb-2" style={{ color: 'var(--brown)' }}>ຈັດຖົງໂດຍກົງ</div>
-                <div className="text-sm font-bold leading-relaxed" style={{ color: 'var(--gray3)' }}>
-                  ທ່ານຈະໃສ່ສິນຄ້າໃນແຕ່ລະຖົງໄດ້ທັນທີ<br/>
-                  ໂດຍບໍ່ຈຳເປັນຕ້ອງເລືອກຈຳນວນລວມກ່ອນ
-                </div>
-              </div>
-            ) : (
-              <>
-                <div className="text-center text-xs font-black tracking-widest uppercase mb-4" style={{ color: 'var(--gray3)' }}>
-                  ແຕະເພື່ອເລືອກ · Tap to select
-                </div>
-                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-                  {menus.map((_, i) => i).sort((a, b) => ((stock[a]||0) === 0 ? 1 : 0) - ((stock[b]||0) === 0 ? 1 : 0)).map((i, pos) => {
-                    const m = menus[i]
-                    const qty = selected[i] || 0
-                    const s = stock[i] || 0
-                    const isOut = s === 0
-                    const isSel = qty > 0
-                    const img = images[i]
-                    const isLastLoneMobile = menus.length % 2 === 1 && pos === menus.length - 1
-                    const isLastLoneMd = menus.length % 3 === 1 && pos === menus.length - 1
-                    let loneClass = ''
-                    if (isLastLoneMobile) loneClass += ' col-span-2 w-1/2 mx-auto'
-                    if (isLastLoneMobile || isLastLoneMd) loneClass += ' md:col-span-1 md:w-full md:mx-0'
-                    if (isLastLoneMd) loneClass += ' md:col-start-2'
-                    if (isLastLoneMobile || isLastLoneMd) loneClass += ' lg:col-start-auto'
-                    return (
-                      <div
-                        key={i}
-                        onClick={() => selectMenu(i)}
-                        className={`rounded-2xl overflow-hidden cursor-pointer border-2 transition-all relative ${
-                          isOut ? 'opacity-50 cursor-not-allowed border-[#e8d5c0]' :
-                          isSel ? 'border-[#3d1f0a] shadow-[0_0_0_2px_#3d1f0a]' : 'border-[#e8d5c0]'
-                        }${loneClass}`}
-                        style={{ background: 'var(--warm-white)' }}
-                      >
-                        {/* Image */}
-                        <div className="aspect-square relative overflow-hidden" style={{ background: 'var(--cream2)' }}>
-                          {img ? (
-                            <img src={img} alt={m.lo} className="w-full h-full object-cover" loading="lazy" />
-                          ) : (
-                            <div className="absolute inset-0 flex items-center justify-center text-4xl">
-                              {EMOJIS[i] || '🍱'}
-                            </div>
-                          )}
-                          {isOut && (
-                            <div className="absolute inset-0 flex items-center justify-center" style={{ background: 'rgba(61,31,10,0.55)' }}>
-                              <span className="text-white font-black text-sm px-2 py-1 rounded-lg" style={{ background: 'rgba(185,28,28,0.9)' }}>
-                                ໝົດ
-                              </span>
-                            </div>
-                          )}
-                          {isSel && (
-                            <div className="absolute top-2 right-2 w-6 h-6 rounded-full flex items-center justify-center text-xs font-black" style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
-                              {qty}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Info */}
-                        <div className="p-2">
-                          <div className="text-sm font-black leading-tight" style={{ color: 'var(--brown)' }}>{m.lo}</div>
-                          <div className="text-sm font-black mt-1" style={{ color: 'var(--brown2)' }}>
-                            {isOut ? 'ໝົດ' : `${(prices[i] || 0).toLocaleString()} ກີບ`}
-                          </div>
-                          {!isOut && (
-                            <div className="text-xs mt-0.5 font-bold" style={{ color: s <= 5 ? '#dc2626' : 'var(--gray3)' }}>
-                              ເຫຼືອ {s} ກ້ອນ{s <= 5 ? ' ⚠' : ''}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Qty row */}
-                        {isSel && (
-                          <div className="flex items-center justify-between px-2 py-2 border-t border-[#e8d5c0]" style={{ background: 'var(--cream2)' }} onClick={e => e.stopPropagation()}>
-                            <button onClick={e => changeQty(e, i, -1)} className="w-8 h-8 rounded-full border-2 border-[#3d1f0a] flex items-center justify-center text-lg font-black" style={{ background: 'var(--warm-white)', color: 'var(--brown)' }}>−</button>
-                            <span className="font-black text-base" style={{ color: 'var(--brown)' }}>{qty}</span>
-                            <button onClick={e => changeQty(e, i, 1)} className="w-8 h-8 rounded-full border-2 border-[#3d1f0a] flex items-center justify-center text-lg font-black" style={{ background: 'var(--warm-white)', color: 'var(--brown)' }}>+</button>
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              </>
-            )}
           </div>
-
-          <div className="p-4 border-t-2 border-[#e8d5c0]" style={{ background: 'var(--warm-white)' }}>
-            {bagMode === 'items' && totalItems > 0 && (
-              <div className="flex items-center justify-between mb-3 px-1">
-                <span className="text-sm font-black" style={{ color: 'var(--brown)' }}>
-                  🛍 {totalItems} ກ້ອນ
-                </span>
-                <span className="text-sm font-black" style={{ color: 'var(--brown)' }}>
-                  {totalPrice.toLocaleString()} ກີບ
-                </span>
-              </div>
-            )}
-            <button
-              className="btn-primary"
-              disabled={bagMode === 'items' && totalItems === 0}
-              onClick={() => setStep(2)}
-            >
-              {bagMode === 'bags' ? 'ຈັດຖົງ →' : 'ຕໍ່ໄປ · Next →'}
-            </button>
-          </div>
-        </>
-      )}
-
-      {/* ─── STEP 2: Bag ─── */}
-      {step === 2 && (
-        <>
-          {/* Pack toast */}
-          {packToast && (
-            <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-6 py-3 rounded-full text-base font-black text-white shadow-xl pointer-events-none"
-              style={{ background: 'var(--brown)' }}>
-              {packToast}
-            </div>
-          )}
-
-          {/* Header */}
-          <div className="text-center px-4 py-4" style={{ background: 'var(--brown)', flexShrink: 0 }}>
-            <div className="font-serif text-2xl font-black" style={{ color: 'var(--cream)' }}>ເລືອກຖົງເຈ້ຍ</div>
-            <div className="text-xs mt-1 tracking-widest uppercase" style={{ color: 'rgba(253,246,238,0.55)' }}>Paper Bag Selection</div>
-          </div>
-
-          {/* Scrollable body */}
-          <div className="flex-1 overflow-y-auto px-4 pt-4 pb-4" style={{ minHeight: 0 }}>
-
-            {/* ── Quick Select (items mode only) ── */}
-            {bagMode === 'items' && (
-              <>
-                <div className="text-xs font-black tracking-widest uppercase mb-3" style={{ color: 'var(--gray3)' }}>
-                  ⚡ ເລືອກດ່ວນ · Quick Select
-                </div>
-                <div className="grid grid-cols-3 gap-3 mb-5">
-                  {QUICK_BAGS.map(opt => (
-                    <button key={opt.id} onClick={() => handleQuickBag(opt.id)}
-                      className="rounded-2xl p-4 text-center active:scale-95 transition-all"
-                      style={{ background: 'var(--warm-white)', border: '2px solid #e8d5c0', boxShadow: '0 2px 8px rgba(61,31,10,0.08)' }}>
-                      <div className="text-3xl mb-2">{opt.icon}</div>
-                      <div className="font-black text-sm leading-tight" style={{ color: 'var(--brown)' }}>{opt.label}</div>
-                      <div className="text-xs font-bold mt-1" style={{ color: 'var(--gray3)' }}>{opt.desc}</div>
-                    </button>
-                  ))}
-                </div>
-
-                {/* ── Divider ── */}
-                <div className="flex items-center gap-3 mb-4">
-                  <div className="flex-1 border-t-2 border-[#e8d5c0]" />
-                  <span className="text-xs font-black tracking-widest px-2" style={{ color: 'var(--gray3)' }}>ຫຼື ຈັດເອງ · OR PACK CUSTOM</span>
-                  <div className="flex-1 border-t-2 border-[#e8d5c0]" />
-                </div>
-
-                {/* ── Progress tracker ── */}
-                <div className="rounded-2xl px-4 py-3 mb-4 flex items-center gap-4"
-                  style={{ background: 'var(--cream2)', border: '2px solid #e8d5c0' }}>
-                  <div className="flex-1">
-                    <div className="flex justify-between text-xs font-black mb-2" style={{ color: 'var(--brown)' }}>
-                      <span>ຈັດແລ້ວ · Packed</span>
-                      <span>{totalPacked} / {totalOrdered}</span>
-                    </div>
-                    <div className="h-3 rounded-full overflow-hidden" style={{ background: '#e8d5c0' }}>
-                      <div className="h-full rounded-full transition-all duration-300"
-                        style={{
-                          width: totalOrdered > 0 ? `${Math.min(100, (totalPacked / totalOrdered) * 100)}%` : '0%',
-                          background: totalPacked >= totalOrdered && totalOrdered > 0 ? '#16a34a' : 'var(--brown)',
-                        }} />
-                    </div>
-                  </div>
-                  <div className="flex-shrink-0 text-center w-14">
-                    <div className="font-black text-3xl leading-none"
-                      style={{ color: totalPacked >= totalOrdered && totalOrdered > 0 ? '#16a34a' : 'var(--brown)' }}>
-                      {totalOrdered - totalPacked}
-                    </div>
-                    <div className="text-xs font-bold mt-0.5" style={{ color: 'var(--gray3)' }}>ເຫຼືອ</div>
-                  </div>
-                </div>
-              </>
-            )}
-
-            {/* Bags mode hint */}
-            {bagMode === 'bags' && (
-              <div className="rounded-2xl px-4 py-3 mb-4 text-center"
-                style={{ background: 'var(--cream2)', border: '2px solid #e8d5c0' }}>
-                <div className="text-xs font-black" style={{ color: 'var(--brown)' }}>
-                  🛍 ຈັດຖົງໂດຍກົງ — ແຕະສິນຄ້າເພື່ອໃສ່ຖົງ
-                </div>
-                <div className="text-xs font-bold mt-1" style={{ color: 'var(--gray3)' }}>
-                  ແຕະຊິບໃນຖົງ = ລຶບ 1 ກ້ອນ
-                </div>
-              </div>
-            )}
-
-            {/* ── Custom Bag Cards ── */}
-            <div className="flex flex-col gap-4">
-              {bagPacks.map((bag, n) => {
-                const filled = Object.values(bag).some(v => v > 0)
-                return (
-                  <div key={n} className="rounded-2xl overflow-hidden"
-                    style={{
-                      border: `2px solid ${filled ? 'var(--brown)' : '#e8d5c0'}`,
-                      background: 'var(--warm-white)',
-                      boxShadow: '0 2px 12px rgba(61,31,10,0.07)',
-                    }}>
-
-                    {/* Bag header */}
-                    <div className="flex items-start gap-3 px-5 py-3"
-                      style={{ background: filled ? 'var(--cream2)' : 'var(--warm-white)' }}>
-                      <div className="flex-shrink-0 w-10 h-10 rounded-xl flex items-center justify-center font-black text-lg mt-0.5"
-                        style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
-                        {n + 1}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="font-black text-base" style={{ color: 'var(--brown)' }}>ຖົງທີ {n + 1}</div>
-                        {filled ? (
-                          <div className="flex flex-wrap gap-1.5 mt-1.5">
-                            {Object.entries(bag).filter(([, qty]) => qty > 0).map(([idx, qty]) => (
-                              bagMode === 'bags' ? (
-                                <button key={idx}
-                                  onClick={() => removeItemFromBag(n, +idx)}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-black active:scale-95 transition-all"
-                                  style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
-                                  {menus[+idx]?.lo} ×{qty} <span className="opacity-60">−</span>
-                                </button>
-                              ) : (
-                                <span key={idx} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-black"
-                                  style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
-                                  {menus[+idx]?.lo} ×{qty}
-                                </span>
-                              )
-                            ))}
-                          </div>
-                        ) : (
-                          <div className="text-sm font-bold mt-0.5" style={{ color: '#c9b9a8' }}>
-                            ຍັງຫວ່າງ — ແຕະລາຍການຂ້າງລຸ່ມ
-                          </div>
-                        )}
-                      </div>
-                      {filled && (
-                        <button
-                          onClick={() => setBagPacks(prev => { const a = prev.map(b => ({ ...b })); a[n] = {}; return a })}
-                          className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-black flex-shrink-0 mt-0.5"
-                          style={{ border: '2px solid #fca5a5', color: '#ef4444', background: '#fff5f5' }}>
-                          ✕
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Item buttons */}
-                    <div className="flex flex-wrap gap-3 px-5 py-4 border-t border-[#e8d5c0]">
-                      {bagMode === 'bags' ? (
-                        // Bags mode: show all menus, limited only by stock
-                        menus.map((m, i) => {
-                          const img = images[i]
-                          const s = stock[i] || 0
-                          const isOut = s === 0
-                          const totalPackedForItem = bagPacks.reduce((ss, b) => ss + (b[i] || 0), 0)
-                          const isDisabled = isOut || totalPackedForItem >= s
-                          const qtyInThisBag = bag[i] || 0
-                          return (
-                            <button key={i}
-                              disabled={isDisabled}
-                              onClick={() => addItemToBag(n, i)}
-                              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl transition-transform ${isDisabled ? 'opacity-40 cursor-not-allowed' : 'active:scale-95'}`}
-                              style={{
-                                background: 'var(--cream)',
-                                border: `2px solid ${qtyInThisBag > 0 ? 'var(--brown)' : '#e8d5c0'}`,
-                                boxShadow: '0 1px 4px rgba(61,31,10,0.08)',
-                                color: 'var(--brown)',
-                              }}>
-                              {img
-                                ? <img src={img} className="w-9 h-9 rounded-lg object-cover flex-shrink-0" alt={m.lo} loading="lazy" />
-                                : <span className="text-2xl flex-shrink-0 leading-none">{EMOJIS[i] || '🍱'}</span>
-                              }
-                              <span className="font-black text-sm">{m.lo}</span>
-                              {qtyInThisBag > 0 && (
-                                <span className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-black flex-shrink-0"
-                                  style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
-                                  {qtyInThisBag}
-                                </span>
-                              )}
-                            </button>
-                          )
-                        })
-                      ) : (
-                        // Items mode: only show pre-selected items, limited by ordered qty
-                        Object.entries(selected).map(([idx]) => {
-                          const img = images[+idx]
-                          const name = menus[+idx]?.lo || ''
-                          const itemOrdered = selected[+idx] || 0
-                          const itemPackedTotal = bagPacks.reduce((s, b) => s + (b[idx] || 0), 0)
-                          const itemRemaining = itemOrdered - itemPackedTotal
-                          const qtyInThisBag = bag[idx] || 0
-                          const isDisabled = itemRemaining <= 0
-                          return (
-                            <button key={idx}
-                              disabled={isDisabled}
-                              onClick={() => addItemToBag(n, idx)}
-                              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl transition-transform ${isDisabled ? 'opacity-40 cursor-not-allowed' : 'active:scale-95'}`}
-                              style={{
-                                background: 'var(--cream)',
-                                border: `2px solid ${qtyInThisBag > 0 ? 'var(--brown)' : '#e8d5c0'}`,
-                                boxShadow: '0 1px 4px rgba(61,31,10,0.08)',
-                                color: 'var(--brown)',
-                              }}>
-                              {img
-                                ? <img src={img} className="w-9 h-9 rounded-lg object-cover flex-shrink-0" alt={name} loading="lazy" />
-                                : <span className="text-2xl flex-shrink-0 leading-none">{EMOJIS[+idx] || '🍱'}</span>
-                              }
-                              <span className="font-black text-sm">{name}</span>
-                              {qtyInThisBag > 0 && (
-                                <span className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-black flex-shrink-0"
-                                  style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
-                                  {qtyInThisBag}
-                                </span>
-                              )}
-                            </button>
-                          )
-                        })
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-
-            {/* ── Add Bag button ── */}
-            <div className="flex justify-end mt-4 mb-2">
-              <button
-                onClick={() => setBagPacks(prev => [...prev, {}])}
-                className="flex items-center gap-2 px-6 py-3 rounded-2xl font-black text-base active:scale-95 transition-all"
-                style={{ background: 'var(--brown)', color: 'var(--cream)', boxShadow: '0 4px 12px rgba(61,31,10,0.25)' }}>
-                ➕ ເພີ່ມຖົງ
-              </button>
-            </div>
-          </div>
-
-          {/* Always-visible bottom bar */}
-          <div className="px-4 pt-3 pb-5 border-t-2 border-[#e8d5c0] flex flex-col gap-2"
-            style={{ background: 'var(--warm-white)', flexShrink: 0 }}>
-            {bagPacks.every(b => !Object.keys(b).length) && (
-              <div className="text-center text-sm font-bold mb-1" style={{ color: 'var(--gray3)' }}>
-                {bagMode === 'bags' ? 'ໃສ່ສິນຄ້າຢ່າງໜ້ອຍ 1 ຖົງ' : 'ເລືອກດ່ວນ ຫຼື ໃສ່ຢ່າງໜ້ອຍ 1 ຖົງ'}
-              </div>
-            )}
-            <button
-              className="btn-primary py-4 text-lg font-black"
-              disabled={bagPacks.every(b => !Object.keys(b).length)}
-              onClick={() => setStep(3)}>
-              ✓ ຢືນຢັນ · Confirm
-            </button>
-            <button className="btn-outline py-3 text-base" onClick={() => setStep(1)}>← ກັບຄືນ · Back</button>
-          </div>
-        </>
-      )}
-
-      {/* ─── STEP 3: Summary + QR ─── */}
-      {step === 3 && (
-        <>
-          {/* Sub-header — scrolls with page */}
-          <div className="text-center py-4" style={{ background: 'var(--brown)' }}>
-            <div className="font-serif text-xl font-black" style={{ color: 'var(--cream)' }}>ສະຫຼຸບ · ຊຳລະເງິນ</div>
-          </div>
-
-          {/* Natural-flow content — browser window scrollbar */}
-          <div className="p-4 flex flex-col gap-4">
-
-            {/* 1. Items — inner scroll, shows 3 rows before scrolling */}
-            <div className="rounded-2xl overflow-hidden border-2 border-[#e8d5c0]" style={{ background: 'var(--warm-white)' }}>
-              <div className="px-4 pt-3 pb-2 flex items-center justify-between border-b border-[#e8d5c0]">
-                <span className="text-xs font-black tracking-widest uppercase" style={{ color: 'var(--gray3)' }}>ລາຍການ · Items</span>
-                <span className="text-xs font-bold px-2 py-0.5 rounded-full" style={{ background: 'var(--cream2)', color: 'var(--brown)' }}>
-                  {totalItems} ກ້ອນ
-                </span>
-              </div>
-              {/* maxHeight = 3 rows × 61px (py-3 + h-9 + border) */}
-              <div className="overflow-y-auto" style={{ maxHeight: 183 }}>
-                {Object.entries(effectiveSelected).map(([i, qty]) => (
-                  <div key={i} className="flex items-center gap-3 px-4 py-3 border-b border-[#f5ebe0] last:border-0">
-                    {images[+i]
-                      ? <img src={images[+i]} className="w-9 h-9 rounded-xl object-cover flex-shrink-0" alt="" loading="lazy" />
-                      : <span className="text-2xl flex-shrink-0 leading-none w-9 text-center">{EMOJIS[+i] || '🍱'}</span>}
-                    <span className="flex-1 text-sm font-bold" style={{ color: 'var(--brown)' }}>{menus[+i]?.lo}</span>
-                    <span className="text-sm font-black flex-shrink-0" style={{ color: 'var(--brown)' }}>×{qty}</span>
-                    <span className="text-sm font-bold flex-shrink-0 ml-2" style={{ color: 'var(--gray3)' }}>{((prices[+i] || 0) * qty).toLocaleString()}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* 2. Total price */}
-            <div className="rounded-2xl overflow-hidden border-2 border-[#3d1f0a]">
-              <div className="px-5 py-5 flex items-center justify-between" style={{ background: 'var(--brown)' }}>
-                <div>
-                  <div className="text-xs font-black tracking-widest uppercase" style={{ color: 'rgba(253,246,238,0.6)' }}>ລວມທັງໝົດ</div>
-                  <div className="text-xs font-black tracking-widest uppercase" style={{ color: 'rgba(253,246,238,0.6)' }}>TOTAL AMOUNT</div>
-                </div>
-                <div className="text-right">
-                  <div className="font-serif font-black leading-none" style={{ fontSize: 38, color: 'var(--cream)' }}>
-                    {totalPrice.toLocaleString()}
-                  </div>
-                  <div className="text-sm font-black mt-1" style={{ color: 'rgba(253,246,238,0.65)' }}>ກີບ (LAK)</div>
-                </div>
-              </div>
-            </div>
-
-          </div>
-
-          {/* Submit bar — sticky at bottom of viewport while page scrolls */}
-          <div className="sticky bottom-0 p-4 border-t-2 border-[#e8d5c0] flex flex-col gap-2" style={{ background: 'var(--warm-white)' }}>
-            <button className="btn-primary" onClick={submitOrder} disabled={submitting}>
-              {submitting ? 'ກຳລັງສົ່ງ...' : 'ຮັບບັດຄິວ · Get Ticket'}
-            </button>
-            <button className="btn-outline" onClick={() => setStep(2)}>← ກັບຄືນ</button>
-          </div>
-        </>
-      )}
-
-      {/* ─── STEP 4: Ticket ─── */}
-      {step === 4 && qnum && ticket && (
-        <>
-          <div className="sticky top-0 z-10 text-center py-4" style={{ background: 'var(--brown)' }}>
-            <div className="font-serif text-xl font-black" style={{ color: 'var(--cream)' }}>ບັດຄິວ · Queue Ticket</div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-6">
-            <div className="w-full max-w-sm mx-auto rounded-2xl overflow-hidden border-2 border-[#3d1f0a] shadow-xl animate-bounce-in">
-              <div className="text-center py-5" style={{ background: 'var(--brown)' }}>
-                <div className="font-serif text-xl font-black" style={{ color: 'var(--cream)' }}>{shopInfo.name}</div>
-                <div className="text-xs tracking-widest uppercase mt-1" style={{ color: 'rgba(253,246,238,0.5)' }}>Queue Ticket</div>
-              </div>
-              <div className="text-center py-6 px-4" style={{ background: 'var(--warm-white)' }}>
-                <div className="text-xs font-black tracking-widest uppercase mb-1" style={{ color: 'var(--gray3)' }}>ເລກຄິວ · QUEUE</div>
-                <div className="font-serif font-black leading-none mb-4" style={{ fontSize: 80, color: 'var(--brown)' }}>
-                  {String(qnum).padStart(4, '0')}
-                </div>
-                <div className="rounded-xl p-3 text-sm font-bold text-left leading-loose" style={{ background: 'var(--cream2)', color: 'var(--brown2)' }}>
-                  {ticket.items.map((it, i) => (
-                    <div key={i}>{it.name} × {it.qty}</div>
-                  ))}
-                  {ticket.bags && <div className="text-xs mt-1" style={{ color: 'var(--gray3)' }}>{ticket.bags}</div>}
-                </div>
-                <div className="flex justify-between text-xs font-bold mt-3 px-1" style={{ color: 'var(--gray3)' }}>
-                  <span>ລວມ: {ticket.total.toLocaleString()} ກີບ</span>
-                  <span>{new Date(ticket.at).toLocaleTimeString('lo-LA', { hour: '2-digit', minute: '2-digit', hour12: false })}</span>
-                </div>
-              </div>
-              <TicketState ticket={ticket} />
-            </div>
-            {ticket.state === 'wait' && payQr && <PayBox ticket={ticket} qr={payQr} />}
-            <ContactSection />
-          </div>
-
-          <div className="p-4 border-t-2 border-[#e8d5c0] flex flex-col gap-2" style={{ background: 'var(--warm-white)' }}>
-            <button
-              className="w-full py-3 rounded-2xl font-black text-sm active:scale-95 transition-all"
-              style={{ background: 'var(--cream2)', color: 'var(--brown)', border: '2px solid var(--cream3)' }}
-              onClick={async () => {
-                // Draw ticket as PNG on canvas
-                const W = 600
-                const lineH = 38
-                const boxH = ticket.items.length * lineH + 56
-                const H = 120 + 180 + boxH + 70
-                const canvas = document.createElement('canvas')
-                canvas.width = W; canvas.height = H
-                const ctx = canvas.getContext('2d')
-
-                // Background
-                ctx.fillStyle = '#fdf6ee'; ctx.fillRect(0, 0, W, H)
-
-                // Brown header
-                ctx.fillStyle = '#3d1f0a'; ctx.fillRect(0, 0, W, 120)
-                ctx.fillStyle = '#fdf6ee'; ctx.textAlign = 'center'
-                ctx.font = 'bold 30px serif'
-                ctx.fillText(shopInfo.name || 'Basic Chinese Bun', W / 2, 58)
-                ctx.font = '13px sans-serif'; ctx.fillStyle = 'rgba(253,246,238,0.5)'
-                ctx.fillText('QUEUE TICKET', W / 2, 88)
-
-                // Queue label
-                ctx.fillStyle = '#aaa'; ctx.font = 'bold 14px sans-serif'
-                ctx.fillText('ເລກຄິວ · QUEUE', W / 2, 148)
-
-                // Queue number
-                ctx.fillStyle = '#3d1f0a'; ctx.font = 'bold 110px serif'
-                ctx.fillText(String(qnum).padStart(4, '0'), W / 2, 268)
-
-                // Items box
-                const boxY = 300
-                ctx.fillStyle = '#f5ebe0'
-                ctx.beginPath()
-                ctx.roundRect ? ctx.roundRect(40, boxY, W - 80, boxH, 14) : ctx.rect(40, boxY, W - 80, boxH)
-                ctx.fill()
-                ctx.fillStyle = '#6b4226'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'left'
-                let y = boxY + 38
-                ticket.items.forEach(it => { ctx.fillText(`${it.name}  ×${it.qty}`, 64, y); y += lineH })
-                ctx.fillStyle = '#999'; ctx.font = '15px sans-serif'
-                ctx.fillText(`ລວມ: ${ticket.total.toLocaleString()} ກີບ`, 64, boxY + boxH - 16)
-
-                // Footer
-                ctx.fillStyle = '#f0e0cc'; ctx.fillRect(0, boxY + boxH + 14, W, H)
-                ctx.fillStyle = '#6b4226'; ctx.font = 'bold 18px sans-serif'; ctx.textAlign = 'center'
-                ctx.fillText('ກະລຸນາລໍຖ້າການຮຽກຄິວ', W / 2, boxY + boxH + 52)
-
-                const qstr = String(qnum).padStart(4, '0')
-                const blob = await new Promise(r => canvas.toBlob(r, 'image/png'))
-                const file = new File([blob], `queue-${qstr}.png`, { type: 'image/png' })
-
-                if (navigator.share && navigator.canShare?.({ files: [file] })) {
-                  try { await navigator.share({ files: [file], title: `ບັດຄິວ #${qstr}` }); return } catch (_) {}
-                }
-                // Fallback: download
-                const url = URL.createObjectURL(blob)
-                const a = document.createElement('a'); a.href = url; a.download = `queue-${qstr}.png`; a.click()
-                setTimeout(() => URL.revokeObjectURL(url), 1000)
-              }}>
-              🖼 ບັນທຶກຮູບບັດຄິວ
-            </button>
-            <button className="btn-primary" onClick={resetOrder}>+ ອໍເດີໃໝ່ · New Order</button>
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
-
-const STATES = {
-  wait: ['#b45309', '💰 ຍັງບໍ່ໄດ້ຈ່າຍ', 'ຈ່າຍດ້ວຍ QR ຂ້າງລຸ່ມ ຫຼື ຈ່າຍຢູ່ເຄົາເຕີ'],
-  paid: ['#2d6a2d', '✓ ຈ່າຍແລ້ວ', 'ພວກເຮົາກຳລັງກຽມໃຫ້ ກະລຸນາລໍຖ້າເອີ້ນຄິວ'],
-  done: ['#2d6a2d', '🛍 ເຄື່ອງພ້ອມແລ້ວ', 'ມາຮັບຢູ່ໜ້າຮ້ານໄດ້ເລີຍ'],
-  cancelled: ['#b3261e', '✕ ອໍເດີນີ້ຖືກຍົກເລີກ', 'ກະລຸນາຖາມພະນັກງານ'],
-}
-
-function TicketState({ ticket }) {
-  const [color, title, text] = STATES[ticket.state] || STATES.wait
-  if (ticket.state === 'wait' && ticket.screen) return (
-    <div className="text-center py-4 px-4" role="status" style={{ background: color, color: '#fff' }}>
-      <div className="font-black text-lg leading-snug">ໄປທີ່ຈໍໜ້າຮ້ານ ແລ້ວສະແກນ</div>
-      <div className="flex items-center justify-center gap-4 my-3">
-        <span className="font-black text-3xl">QR ເບີ</span>
-        <span className="rounded-full flex items-center justify-center font-black leading-none"
-          style={{ width: 92, height: 92, fontSize: 60, background: '#3d1f0a', color: '#fdf6ee', border: '4px solid #fdf6ee' }}>{ticket.screen}</span>
+          {bags.every(b => sum(b) > 0) && <button onClick={newBag} style={{ flex: 'none', marginTop: 7, height: 62, padding: '0 16px', borderRadius: 18, background: '#f6eee2', fontSize: 17, fontWeight: 800 }}>+ ຖົງໃໝ່</button>}
+        </div>
+        <div style={{ padding: '12px 16px 0' }}>
+          <button data-next onClick={() => { setBags(filled); setCur(0); setStep('review') }} style={{ ...dark, width: '100%', height: 60, borderRadius: 20, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 20px', fontSize: 20 }}><span>ຕໍ່ໄປ</span><span>{kip(total)}</span></button>
+        </div>
       </div>
-      <div className="text-base font-black">{ticket.total.toLocaleString()} ກີບ</div>
-    </div>
-  )
-  return (
-    <div className="text-center py-4 px-4" role="status" style={{ background: color, color: '#fff' }}>
-      <div className="font-black text-xl leading-snug">{title}</div>
-      <div className="text-sm font-bold mt-1">{text}</div>
-    </div>
-  )
-}
-
-function PayBox({ ticket, qr }) {
-  async function save() {
-    const name = `pay-${String(ticket.qnum).padStart(4, '0')}.png`
-    const blob = await (await fetch(qr)).blob()
-    const file = new File([blob], name, { type: 'image/png' })
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file] }); return } catch (e) { if (e.name === 'AbortError') return }
-    }
-    const a = document.createElement('a'); a.href = qr; a.download = name; a.click()
-  }
-  return (
-    <div className="w-full max-w-sm mx-auto mt-4 rounded-2xl p-4 text-center" style={{ background: '#fff', border: '2px solid #e8d5c0' }}>
-      <div className="text-sm font-bold" style={{ color: 'var(--gray3)' }}>ຍອດທີ່ຕ້ອງຈ່າຍ</div>
-      <div className="font-black leading-tight" style={{ fontSize: 34, color: 'var(--brown)' }}>{ticket.total.toLocaleString()} ກີບ</div>
-      {ticket.off > 0 && <div className="text-xs font-bold" style={{ color: 'var(--gray3)' }}>ຫຼຸດໃຫ້ {ticket.off} ກີບ</div>}
-      <img src={qr} alt="QR ຈ່າຍເງິນ" className="w-full max-w-[260px] mx-auto" />
-      <button onClick={save} className="w-full py-3 rounded-2xl font-black text-base" style={{ background: 'var(--brown)', color: 'var(--cream)' }}>
-        ບັນທຶກ QR ໄປຈ່າຍໃນແອັບທະນາຄານ
-      </button>
-      <div className="text-xs font-bold mt-2" style={{ color: 'var(--gray3)' }}>ຈ່າຍເງິນສົດ ຈ່າຍຢູ່ເຄົາເຕີໄດ້ເລີຍ</div>
-    </div>
-  )
+    )}
+  </>)
 }
