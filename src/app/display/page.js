@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { supabase } from '../../lib/supabase'
+import { laoQrImage } from '../../lib/laoQr'
 
 export default function DisplayPage() {
   const [shopInfo, setShopInfo] = useState({ name: 'Basic Chinese Bun' })
@@ -11,6 +12,7 @@ export default function DisplayPage() {
   const [prices, setPrices] = useState([])
   const [images, setImages] = useState({})
   const [stock, setStock] = useState([])
+  const [payQr, setPayQr] = useState(null) // { total, src }: the shop's QR with this bill's amount locked in
 
   useEffect(() => {
     if (!supabase) return
@@ -102,11 +104,21 @@ export default function DisplayPage() {
   }, [])
 
   const hasOrder = order.items && order.items.length > 0
+  const total = hasOrder ? order.total || 0 : 0
+  useEffect(() => {
+    if (!(total > 0)) return
+    let on = true
+    laoQrImage(total).then(src => { if (on) setPayQr({ total, src }) }).catch(() => {})
+    return () => { on = false }
+  }, [total])
+  // Never leave the last bill's amount up under a new total. If the locked QR
+  // cannot be made, the shop's ordinary one is shown and the customer types.
+  const billQr = payQr?.total === total ? payQr.src : qrImage
   // QR goes up for every payment method. It was hidden on cash sales for a
   // while on the theory that it was clutter, but at the counter the customer
   // often switches to transferring once they see the total — and staff want
   // it there without having to re-ring the sale.
-  const showQr = !!qrImage
+  const showQr = !!billQr
 
   // The board fits exactly 8 cards (4 x 2) and stays on one page — no
   // rotation. Shops carry more items than that, so order them the same way
@@ -227,7 +239,7 @@ export default function DisplayPage() {
           {showQr && (
             <div className="flex flex-col items-center justify-center gap-3 rounded-3xl p-6" style={{ background: 'var(--warm-white)' }}>
               <div className="text-sm font-black tracking-widest uppercase" style={{ color: 'var(--gray3)' }}>ສະແກນຊຳລະ</div>
-              <img src={qrImage} alt="QR" className="rounded-xl" style={{ width: '100%', maxWidth: 460 }} />
+              <img src={billQr} alt="QR" className="rounded-xl" style={{ width: '100%', maxWidth: 460 }} />
             </div>
           )}
         </div>
