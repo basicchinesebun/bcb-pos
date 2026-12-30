@@ -123,8 +123,8 @@ const CSS = `
 .op button:focus-visible{outline:3px solid #5c3a20;outline-offset:2px}
 .op .bob{animation:op-bob 4.5s ease-in-out infinite;transform-origin:60% 100%}
 @keyframes op-bob{50%{transform:translateY(-2%) rotate(-1deg)}}
-.op .cream{background:#fbf1e6 url(/order/cream.webp) center/cover}
-.op .choco{background:#241a16 url(/order/choco.webp) center/cover}
+.op .cream{background:#fbf1e6}
+.op .choco{background:radial-gradient(circle at 78% 60%,#8a5632,#5e371f 75%)}
 .op .tray{overflow-x:auto;scrollbar-width:none}.op .tray::-webkit-scrollbar{display:none}
 @media (prefers-reduced-motion:reduce){.op .bob{animation:none}}`
 
@@ -376,29 +376,29 @@ export default function OrderPage() {
   if (step === 'ticket' && ticket) {
     const { state, screen, late } = ticket
     if (state === 'wait') return shell(
-      <div className="choco" style={{ ...col, color: '#fff', textAlign: 'center' }}>
+      <div className="cream" style={{ ...col, color: '#2b1a0e', textAlign: 'center' }}>
         <div style={mid} role="status">
           {screen ? <>
             <h1 style={h1}>ໄປສະແກນຈ່າຍ<br />ຢູ່ແທັບເລັດໜ້າຮ້ານ</h1>
-            <div aria-hidden="true" style={{ width: 290, maxWidth: '100%', boxSizing: 'border-box', border: '8px solid #0f0906', borderRadius: 26, background: '#fbf1e6', padding: 12, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, color: '#75543f', fontSize: 34, fontWeight: 800, boxShadow: '0 0 0 2px #59443a' }}>
+            <div aria-hidden="true" style={{ width: 290, maxWidth: '100%', boxSizing: 'border-box', border: '8px solid #5c3a20', borderRadius: 26, background: '#fbf1e6', padding: 12, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, color: '#75543f', fontSize: 34, fontWeight: 800, boxShadow: '0 14px 26px -14px rgba(70,40,15,.55)' }}>
               {SCREENS.map(n => <div key={n} style={{ height: 'min(96px, 11dvh)', borderRadius: 14, display: 'grid', placeItems: 'center', background: n === screen ? '#f3b64c' : '#ecdcc5', ...(n === screen && { color: '#2b1a0e', fontSize: 'min(72px, 8.5dvh)', lineHeight: 1 }) }}>{n}</div>)}
             </div>
-            <div style={{ fontSize: 34, lineHeight: 1.2, fontWeight: 800, color: '#f3cf8f' }}>QR ເບີ <span data-screen>{screen}</span></div>
+            <div style={{ fontSize: 34, lineHeight: 1.2, fontWeight: 800, color: '#2b1a0e' }}>QR ເບີ <span data-screen>{screen}</span></div>
           </> : late ? <>
             <h1 style={h1}>ໝົດເວລາຈ່າຍແລ້ວ</h1>
-            <div style={{ fontSize: 18, color: '#ecdcc5' }}>ຖ້າໂອນແລ້ວ ກະລຸນາແຈ້ງພະນັກງານ</div>
+            <div style={{ fontSize: 18, color: '#6b4a33' }}>ຖ້າໂອນແລ້ວ ກະລຸນາແຈ້ງພະນັກງານ</div>
           </> : <>
             <h1 style={h1}>ລໍຖ້າ QR ຫວ່າງ</h1>
-            <div style={{ fontSize: 18, color: '#ecdcc5' }}>ມີຄົນກຳລັງຈ່າຍຢູ່ ເບີ QR ຈະຂຶ້ນຢູ່ໜ້ານີ້ເອງ</div>
+            <div style={{ fontSize: 18, color: '#6b4a33' }}>ມີຄົນກຳລັງຈ່າຍຢູ່ ເບີ QR ຈະຂຶ້ນຢູ່ໜ້ານີ້ເອງ</div>
           </>}
           <div>
             <div data-amount style={{ fontSize: 44, lineHeight: 1.15, fontWeight: 700, fontFamily: NUM }}>{kip(ticket.total)}</div>
-            <div style={{ fontSize: 16, marginTop: 4, color: '#ecdcc5' }}>ຮັບສະເພາະເງິນໂອນ</div>
+            <div style={{ fontSize: 16, marginTop: 4, color: '#6b4a33' }}>ຮັບສະເພາະເງິນໂອນ</div>
           </div>
         </div>
         <div style={{ padding: '0 20px calc(18px + env(safe-area-inset-bottom))' }}>
-          {!late && <div style={{ fontSize: 18, fontWeight: 600, color: '#ecdcc5', marginBottom: 12 }}>ຈ່າຍແລ້ວ ເລກຄິວຈະຂຶ້ນຢູ່ໜ້ານີ້</div>}
-          <button onClick={editBill} style={{ width: '100%', minHeight: 50, borderRadius: 16, border: '1.5px solid #8d7361', color: '#ecdcc5', fontSize: 16, fontWeight: 600 }}>{late ? 'ສັ່ງໃໝ່' : 'ແກ້ລາຍການ'}</button>
+          {!late && <div style={{ fontSize: 18, fontWeight: 600, color: '#6b4a33', marginBottom: 12 }}>ຈ່າຍແລ້ວ ເລກຄິວຈະຂຶ້ນຢູ່ໜ້ານີ້</div>}
+          <button onClick={editBill} style={{ width: '100%', minHeight: 50, borderRadius: 16, border: '1.5px solid #8d7361', color: '#6b4a33', fontSize: 16, fontWeight: 600 }}>{late ? 'ສັ່ງໃໝ່' : 'ແກ້ລາຍການ'}</button>
         </div>
       </div>
     )
@@ -424,7 +424,7 @@ export default function OrderPage() {
     )
   }
 
-  const plain = (title, text) => shell(<div className="choco" style={{ ...col, color: '#fff', textAlign: 'center' }}><div style={mid}><img src="/logo.jpg" alt="" style={{ width: 84, height: 84, borderRadius: '50%', objectFit: 'cover' }} /><h1 style={h1}>{title}</h1><div style={{ fontSize: 17, color: '#ecdcc5' }}>{text}</div></div></div>)
+  const plain = (title, text) => shell(<div className="cream" style={{ ...col, color: '#2b1a0e', textAlign: 'center' }}><div style={mid}><img src="/logo.jpg" alt="" style={{ width: 84, height: 84, borderRadius: '50%', objectFit: 'cover' }} /><h1 style={h1}>{title}</h1><div style={{ fontSize: 17, color: '#6b4a33' }}>{text}</div></div></div>)
   if (codeValid === false) return plain('ລິ້ງໝົດອາຍຸແລ້ວ', 'ກະລຸນາສະແກນ QR ຢູ່ໜ້າຮ້ານ')
   if (loading) return plain('Basic Chinese Bun', 'ກຳລັງໂຫຼດ...')
   if (!menus.length) return plain('ໂຫຼດເມນູບໍ່ໄດ້', 'ກະລຸນາກວດອິນເຕີເນັດ ແລ້ວເປີດໃໝ່')
