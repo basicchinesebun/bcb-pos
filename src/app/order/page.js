@@ -124,7 +124,7 @@ const CSS = `
 .op .bob{animation:op-bob 4.5s ease-in-out infinite;transform-origin:60% 100%}
 @keyframes op-bob{50%{transform:translateY(-2%) rotate(-1deg)}}
 .op .cream{background:#fbf1e6}
-.op .choco{background:radial-gradient(circle at 78% 60%,#8a5632,#5e371f 75%)}
+.op .choco{background:#241a16 url(/order/choco.webp) center/cover}
 .op .tray{overflow-x:auto;scrollbar-width:none}.op .tray::-webkit-scrollbar{display:none}
 @media (prefers-reduced-motion:reduce){.op .bob{animation:none}}`
 
